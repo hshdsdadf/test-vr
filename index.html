@@ -51,6 +51,56 @@ const ramp = new THREE.DataTexture(new Uint8Array([150, 215, 255]), 3, 1, THREE.
 ramp.needsUpdate = true;
 const mat = c => new THREE.MeshToonMaterial({ color: c, gradientMap: ramp });
 const ink = new THREE.MeshBasicMaterial({ color: 0x14121a, side: THREE.BackSide, fog: false });
+// ---------- turf and field details ----------
+function canvasTexture(w, h, draw, repeatX = 1, repeatY = 1) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 16;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeatX, repeatY); return t;
+}
+let grassSeed = 11; const rand = () => (grassSeed = (grassSeed * 16807) % 2147483647) / 2147483647;
+// tiny blades painted on a light tile; each surface tints it its own colour
+const bladeTile = canvasTexture(512, 512, g => {
+  g.fillStyle = '#d4d4d4'; g.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 9000; i++) {
+    const x = rand() * 512, y = rand() * 512, dx = (rand() - 0.5) * 7, dy = -(5 + rand() * 9), v = 150 + Math.floor(rand() * 105);
+    g.strokeStyle = `rgb(${v},${v},${v})`; g.lineWidth = 1.5 + rand() * 1.5;
+    for (const ox of [-512, 0, 512]) for (const oy of [-512, 0, 512]) { g.beginPath(); g.moveTo(x + ox, y + oy); g.lineTo(x + ox + dx, y + oy + dy); g.stroke(); }
+  }
+});
+function turf(mesh) {                            // put the grass tile on a flat surface at real-world size
+  const { width, height } = mesh.geometry.parameters;
+  const map = bladeTile.clone(); map.repeat.set(width / 1.6, height / 1.6); map.needsUpdate = true;
+  mesh.material.map = map;
+}
+
+// block style yard numbers
+const DIGITS = {
+  0: [[[32,12],[68,12],[86,30],[86,130],[68,148],[32,148],[14,130],[14,30],[32,12],[46,12]]],
+  1: [[[26,40],[54,12],[54,148]], [[24,148],[86,148]]],
+  2: [[[14,44],[14,30],[32,12],[68,12],[86,30],[86,62],[14,132],[14,148],[90,148]]],
+  3: [[[14,12],[68,12],[86,30],[86,62],[68,80],[36,80]], [[68,80],[86,98],[86,130],[68,148],[14,148]]],
+  4: [[[68,148],[68,12],[14,104],[94,104]]],
+  5: [[[86,12],[18,12],[18,74],[68,74],[86,92],[86,130],[68,148],[14,148]]]
+};
+function drawDigit(g, n, x, y, s) {
+  for (const [width, color] of [[34, '#1d3b1a'], [25, '#f4f4f0']]) {
+    g.lineWidth = width * s; g.strokeStyle = color; g.lineJoin = 'miter'; g.lineCap = 'square';
+    for (const stroke of DIGITS[n]) {
+      g.beginPath(); stroke.forEach(([px, py], i) => g[i ? 'lineTo' : 'moveTo'](x + px * s, y + py * s)); g.stroke();
+    }
+  }
+}
+function numberTexture(n, arrow) {               // arrow: -1 left, 1 right, 0 none
+  return canvasTexture(1024, 512, g => {
+    const d = String(n), s = 2.6;
+    drawDigit(g, d[0], 512 - 170 - 50 * s, 48, s); drawDigit(g, d[1], 512 + 170 - 50 * s, 48, s);
+    if (arrow) {
+      const x = 512 + arrow * 340;
+      g.beginPath(); g.moveTo(x, 90); g.lineTo(x + arrow * 140, 150); g.lineTo(x, 210); g.closePath();
+      g.fillStyle = '#f4f4f0'; g.strokeStyle = '#1d3b1a'; g.lineWidth = 12; g.fill(); g.stroke();
+    }
+  });
+}
 // ---------- full field ----------
 const YD = 0.9144, HALF_W = 26.667 * YD, GOAL = 50 * YD, END = 60 * YD;
 const START = 22.86;                              // you start on the 25 yard line, facing that goal
@@ -60,10 +110,10 @@ function flat(w, d, c, x, z, layer = 0) {
   const p = new THREE.Mesh(new THREE.PlaneGeometry(w, d), m);
   p.rotation.x = -Math.PI / 2; p.position.set(x, layer * 0.006, z); field.add(p); return p;
 }
-flat(260, 320, 0x4fae44, 0, 0, 0).position.y = -0.03;
-for (let i = 0; i < 20; i++) flat(2 * HALF_W, 5 * YD, i % 2 ? 0x57b842 : 0x66c94f, 0, -GOAL + (i + 0.5) * 5 * YD, 1); // mowing stripes
-flat(2 * HALF_W, 10 * YD, 0xd9262e, 0, -55 * YD, 1);                                   // end zones
-flat(2 * HALF_W, 10 * YD, 0x2456c8, 0, 55 * YD, 1);
+{ const g = flat(260, 320, 0x4a9e3c, 0, 0, 0); g.position.y = -0.03; turf(g); }
+for (let i = 0; i < 20; i++) turf(flat(2 * HALF_W, 5 * YD, i % 2 ? 0x4a9e3b : 0x59b546, 0, -GOAL + (i + 0.5) * 5 * YD, 1)); // mowing stripes
+turf(flat(2 * HALF_W, 10 * YD, 0xd9262e, 0, -55 * YD, 1));                                   // end zones
+turf(flat(2 * HALF_W, 10 * YD, 0x2456c8, 0, 55 * YD, 1));
 for (let i = -10; i <= 10; i++) flat(2 * HALF_W, Math.abs(i) === 10 ? 0.2 : 0.1, 0xffffff, 0, i * 5 * YD, 2);  // every 5 yards
 const HASH = 3.083 * YD;                          // pro hash marks
 for (let i = -49; i <= 49; i++) if (i % 5) for (const x of [-HALF_W + 0.5, -HASH, HASH, HALF_W - 0.5])
@@ -74,14 +124,6 @@ for (const s of [-1, 1]) {
 }
 
 // yard numbers, readable from the nearer sideline, arrows toward the nearer goal
-function numberTexture(n, arrow) {                // arrow: -1 left, 1 right, 0 none
-  const c = document.createElement('canvas'); c.width = 512; c.height = 256;
-  const g = c.getContext('2d'), d = String(n);
-  g.fillStyle = '#fff'; g.font = '900 230px "Arial Narrow", Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
-  g.fillText(d[0], 256 - 80, 210); g.fillText(d[1], 256 + 80, 210);
-  if (arrow) { const x = 256 + arrow * 175; g.beginPath(); g.moveTo(x, 55); g.lineTo(x + arrow * 70, 80); g.lineTo(x, 105); g.fill(); }
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 16; return t;
-}
 for (let i = -8; i <= 8; i += 2) for (const side of [-1, 1]) {
   const z = i * 5 * YD, yards = 50 - Math.abs(i) * 5;
   const arrow = i === 0 ? 0 : Math.sign(i) * -side;
@@ -91,6 +133,48 @@ for (let i = -8; i <= 8; i += 2) for (const side of [-1, 1]) {
   const holder = new THREE.Group(); holder.add(m);
   holder.position.set(side * (HALF_W - 13 * YD), 0.02, z); holder.rotation.y = side * Math.PI / 2; field.add(holder);
 }
+
+// ---------- field details ----------
+for (const s of [-1, 1]) {
+  flat(1.8, 0.1, 0xffffff, 0, s * (GOAL - 3 * YD), 2);                  // conversion spot
+  for (const x of [-HALF_W, HALF_W]) flat(0.1, 2 * END, 0xffffff, x, 0, 2);
+  for (let i = -49; i <= 49; i++) if (i % 5) flat(0.6, 0.08, 0xffffff, s * (HALF_W - 1.1), i * YD, 2); // one yard ticks
+}
+
+// short blades of real turf around your feet
+const paint = canvasTexture(512, 1024, (g, w, h) => {         // colour of the ground under each blade
+  const sx = w / (2 * HALF_W), sz = h / (2 * END), box = (x, z, bw, bd, c) => { g.fillStyle = c; g.fillRect((x - bw / 2 + HALF_W) * sx, (z - bd / 2 + END) * sz, bw * sx, bd * sz); };
+  for (let i = 0; i < 20; i++) box(0, -GOAL + (i + 0.5) * 5 * YD, 2 * HALF_W, 5 * YD, i % 2 ? '#3f8f32' : '#4ba23a');
+  box(0, -55 * YD, 2 * HALF_W, 10 * YD, '#b81f27'); box(0, 55 * YD, 2 * HALF_W, 10 * YD, '#1d47a6');
+  for (let i = -10; i <= 10; i++) box(0, i * 5 * YD, 2 * HALF_W, 0.14, '#eeeeea');
+  for (let i = -49; i <= 49; i++) for (const x of [-HALF_W + 0.5, -HASH, HASH, HALF_W - 0.5]) box(x, i * YD, 0.61, 0.13, '#eeeeea');
+});
+paint.flipY = false; paint.wrapS = paint.wrapT = THREE.ClampToEdgeWrapping; paint.needsUpdate = true;
+const BLADES = 14000, PATCH = 9;
+const blade = new THREE.InstancedBufferGeometry();
+blade.setAttribute('position', new THREE.Float32BufferAttribute([-0.005, 0, 0, 0.005, 0, 0, 0, 0.028, 0.004], 3));
+const spots3 = new Float32Array(BLADES * 4);
+for (let i = 0; i < BLADES; i++) spots3.set([rand() * PATCH, rand() * PATCH, rand() * 6.283, 0.7 + rand() * 0.6], i * 4);
+blade.setAttribute('spot', new THREE.InstancedBufferAttribute(spots3, 4)); blade.instanceCount = BLADES;
+const bladeUniforms = { you: { value: new THREE.Vector2() }, paint: { value: paint } };
+const blades = new THREE.Mesh(blade, new THREE.ShaderMaterial({ uniforms: bladeUniforms, side: THREE.DoubleSide,
+  vertexShader: `
+    attribute vec4 spot; uniform vec2 you; uniform sampler2D paint; varying vec3 vColor;
+    void main() {
+      vec2 at = you + mod(spot.xy - you, 9.0) - 4.5;
+      float fade = 1.0 - smoothstep(2.5, 4.5, length(at - you));
+      vec2 uv = vec2((at.x + ${HALF_W.toFixed(4)}) / ${(2 * HALF_W).toFixed(4)}, (at.y - ${START.toFixed(4)} + ${END.toFixed(4)}) / ${(2 * END).toFixed(4)});
+      float inside = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
+      vec3 ground = mix(vec3(0.22, 0.52, 0.19), texture2D(paint, uv).rgb, inside);
+      // texture colours arrive linear, turn them back for the screen
+      ground = mix(ground, pow(ground, vec3(1.0 / 2.2)), inside);
+      vColor = ground * (position.y > 0.0 ? 1.18 : 0.78);
+      float c = cos(spot.z), s = sin(spot.z);
+      vec3 p = vec3(position.x * c - position.z * s, position.y * spot.w * fade, position.x * s + position.z * c);
+      gl_Position = projectionMatrix * viewMatrix * vec4(p + vec3(at.x, 0.012, at.y), 1.0);
+    }`,
+  fragmentShader: `varying vec3 vColor; void main() { gl_FragColor = vec4(vColor, 1.0); }` }));
+blades.frustumCulled = false; scene.add(blades);
 
 // ---------- goal posts ----------
 const yellow = mat(0xffd21f), orange = mat(0xff7a1a);
@@ -103,18 +187,7 @@ function pole(r, len, parent, x, y, z) {
   const p = solid(new THREE.CylinderGeometry(r, r, len, 24), yellow, new THREE.CylinderGeometry(r + 0.025, r + 0.025, len + 0.04, 24), parent);
   p.position.set(x, y, z); return p;
 }
-function padTexture() {
-  const c = document.createElement('canvas'); c.width = 1024; c.height = 1024;
-  const g = c.getContext('2d');
-  g.fillStyle = '#d9262e'; g.fillRect(0, 0, 1024, 1024);
-  for (const y of [70, 900]) { g.fillStyle = '#17141f'; g.fillRect(0, y - 12, 1024, 90); g.fillStyle = '#ffd21f'; g.fillRect(0, y, 1024, 66); }
-  for (let x = 0; x <= 1024; x += 256) {          // stitched panels
-    g.strokeStyle = '#17141f'; g.lineWidth = 8; g.beginPath(); g.moveTo(x, 150); g.lineTo(x, 885); g.stroke();
-    g.strokeStyle = '#fff'; g.lineWidth = 4; g.setLineDash([18, 14]); g.beginPath(); g.moveTo(x + 18, 160); g.lineTo(x + 18, 875); g.stroke(); g.setLineDash([]);
-  }
-  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
-}
-const PAD_BACK = 1.8, PAD_R = 0.42, padMap = padTexture();
+const PAD_BACK = 1.8, PAD_R = 0.42, padBlue = mat(0x1f4fbf);
 for (const s of [-1, 1]) {                        // s = which end
   const post = new THREE.Group(); post.position.z = s * END; post.scale.z = s; field.add(post); // +z points away from the field
   const neck = new THREE.CatmullRomCurve3([[0, 0, PAD_BACK], [0, 1.6, PAD_BACK], [0, 2.45, 1.55], [0, 2.93, 0.8], [0, 3.05, 0]]
@@ -126,15 +199,15 @@ for (const s of [-1, 1]) {                        // s = which end
     solid(new THREE.SphereGeometry(0.1, 16, 12), yellow, new THREE.SphereGeometry(0.125, 16, 12), post).position.set(x, 3.05, 0);
   }
   // thick padding around the base
-  const pad = new THREE.Mesh(new THREE.CylinderGeometry(PAD_R, PAD_R, 1.85, 40, 1, true), new THREE.MeshBasicMaterial({ map: padMap }));
+  const pad = new THREE.Mesh(new THREE.CylinderGeometry(PAD_R, PAD_R, 1.85, 40, 1, true), padBlue);
   pad.position.set(0, 0.95, PAD_BACK); post.add(pad);
   const shell = new THREE.Mesh(new THREE.CylinderGeometry(PAD_R + 0.03, PAD_R + 0.03, 1.87, 40, 1, true), ink);
   shell.position.copy(pad.position); post.add(shell);
   for (const y of [0.04, 1.87]) {                 // rounded rims
-    const rim = solid(new THREE.TorusGeometry(PAD_R - 0.04, 0.07, 14, 40), mat(0x2b2740), new THREE.TorusGeometry(PAD_R - 0.04, 0.095, 14, 40), post);
+    const rim = solid(new THREE.TorusGeometry(PAD_R - 0.04, 0.07, 14, 40), padBlue, new THREE.TorusGeometry(PAD_R - 0.04, 0.095, 14, 40), post);
     rim.rotation.x = Math.PI / 2; rim.position.set(0, y, PAD_BACK);
   }
-  const top = new THREE.Mesh(new THREE.CircleGeometry(PAD_R - 0.04, 40), mat(0xd9262e));
+  const top = new THREE.Mesh(new THREE.CircleGeometry(PAD_R - 0.04, 40), padBlue);
   top.rotation.x = -Math.PI / 2; top.position.set(0, 1.88, PAD_BACK); post.add(top);
 }
 
@@ -232,10 +305,6 @@ const fragmentShader = `
     vec3 col = charcoal * (1.0 + 0.12 * knit + 0.08 * (hash(floor(p * 1400.0)) - 0.5) * fine);
     float height = 0.00012 * knit, gloss = 0.08, power = 12.0;
 
-    // finger sides: white stretch panels
-    float sides = smoothstep(0.60, 0.66, vSide) * (1.0 - palm);
-    col = mix(col, white * (1.0 + 0.08 * knit), sides);
-
     // where the finger bones are
     float knuckle = 1e3, pad1 = 1e3, pad2 = 1e3, tips = 1e3;
     for (int f = 0; f < 4; f++) {
@@ -288,27 +357,22 @@ const fragmentShader = `
     height = mix(height, 0.0004 * nub * fine, gripArea);
     gloss = mix(gloss, 0.35, gripArea); power = mix(power, 22.0, gripArea);
 
-    // stitched seams
-    float dash = step(0.4, fract((vRest.z + vRest.x * 0.6) * 300.0));
-    float seam = line(vDorsal + 0.23, 0.012, px * 110.0);
+    // one clean seam where the back meets the palm
+    float seam = line(vDorsal + 0.22, 0.01, px * 80.0);
     col = mix(col, black, seam);
-    col = mix(col, grey, line(vDorsal + 0.17, 0.008, px * 110.0) * dash * fine);
-    col = mix(col, black, (1.0 - palm) * line(vSide - 0.63, 0.012, px * 100.0));
-    col = mix(col, grey, (1.0 - palm) * line(vSide - 0.56, 0.007, px * 100.0) * dash * fine);
-    height -= 0.0005 * seam;
 
     // lighting, with the raised parts catching it
     vec3 n = normalize(vNormalW);
     vec3 sx = dFdx(vPosW), sy = dFdy(vPosW);
     vec3 r1 = cross(sy, n), r2 = cross(n, sx);
     float det = dot(sx, r1);
-    vec3 slope = sign(det) * (dFdx(height) * r1 + dFdy(height) * r2);
+    vec3 slope = sign(det) * (dFdx(height) * r1 + dFdy(height) * r2) * smoothstep(0.15, 0.6, dot(n, normalize(cameraPosition - vPosW)));
     n = normalize(abs(det) * n - slope);
     vec3 L = normalize(vec3(0.35, 0.8, 0.45)), E = normalize(cameraPosition - vPosW);
     float light = dot(n, L);
     col *= 0.62 + 0.55 * max(light, 0.0) + 0.14 * n.y;
     col += gloss * pow(max(dot(n, normalize(L + E)), 0.0), power);
-    col += 0.10 * pow(1.0 - clamp(dot(n, E), 0.0, 1.0), 3.0);                  // soft edge sheen
+    col += 0.04 * pow(1.0 - clamp(dot(n, E), 0.0, 1.0), 3.0);                  // soft edge sheen
     gl_FragColor = vec4(col, 1.0);
   }`;
 
@@ -355,6 +419,14 @@ async function makeGlove(b64, handed) {
       if (j > 0) side[i] += w * Math.abs(n.dot(ax.set(1, 0, 0).applyQuaternion(restQ[j])));
     }
   }
+  // smooth these across neighbouring points so edges on the fingers come out clean
+  const key = i => `${pos.getX(i).toFixed(5)},${pos.getY(i).toFixed(5)},${pos.getZ(i).toFixed(5)}`;
+  const ids = new Map(), id = [...Array(pos.count).keys()].map(i => ids.get(key(i)) ?? ids.set(key(i), ids.size).get(key(i)));
+  const links = [...Array(ids.size)].map(() => new Set()), index = geo.index.array;
+  for (let t = 0; t < index.length; t += 3) for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) if (a !== b) links[id[index[t + a]]].add(id[index[t + b]]);
+  let val = new Float32Array(ids.size); id.forEach((v, i) => val[v] = dorsal[i]);
+  for (let pass = 0; pass < 4; pass++) val = val.map((v, k) => { let sum = v; links[k].forEach(n => sum += val[n]); return sum / (links[k].size + 1); });
+  id.forEach((v, i) => dorsal[i] = val[v]);
   geo.setAttribute('dorsal', new THREE.BufferAttribute(dorsal, 1));
   geo.setAttribute('side', new THREE.BufferAttribute(side, 1));
 
@@ -505,6 +577,7 @@ function move(dt) {
     rig.position.x += nx - headAt.x; rig.position.z += nz - headAt.z;
   }
   rig.updateMatrixWorld(true);
+  bladeUniforms.you.value.set(headAt.x, headAt.z);
 }
 
 // ---------- physics ----------
@@ -543,9 +616,6 @@ for (const [x, z] of spots) {
   const body = new CANNON.Body({ mass: 0.8, shape: new CANNON.Box(new CANNON.Vec3(0.055, 0.23, 0.055)),
     linearDamping: 0.05, angularDamping: 0.2, sleepSpeedLimit: 0.15, sleepTimeLimit: 0.5 });
   const home = new CANNON.Vec3(x, 0.231, z);
-  for (const [y, h] of [[-0.205, 0.05], [0.15, 0.035]]) {
-    const band = new THREE.Mesh(new THREE.BoxGeometry(0.114, h, 0.114), mat(0xf7f5ec)); band.position.y = y; mesh.add(band);
-  }
   body.position.copy(home); world.addBody(body); body.sleep();
   mesh.position.copy(body.position);
   pylons.push({ mesh, body, home, holder: null });
@@ -601,7 +671,12 @@ function readGesture(h, pressed) {                  // pressed: controller grip 
   if (pressed === null) {
     const reach = (p(9).distanceTo(p(0)) + p(14).distanceTo(p(0)) + p(19).distanceTo(p(0)) + p(24).distanceTo(p(0))) / 4;
     const curl = reach / p(11).distanceTo(p(0)), pinch = p(4).distanceTo(p(9));
-    h.fist = curl < (h.fist ? 1.45 : 1.3);                 // strict, used for running
+    // for running every finger must be curled in, and the thumb tucked against them
+    const loose = h.fist ? 0.15 : 0;
+    const curled = [[9, 6], [14, 11], [19, 16], [24, 21]].every(([tip, knuckle]) =>
+      p(tip).distanceTo(p(0)) / p(knuckle).distanceTo(p(0)) < 1.22 + loose);
+    const tucked = Math.min(...[6, 7, 11, 12].map(i => p(4).distanceTo(p(i)))) < 0.048 + loose * 0.07;
+    h.fist = curled && tucked;
     return curl < (h.gripping ? 1.65 : 1.45) || pinch < (h.gripping ? 0.05 : 0.03);   // forgiving, used for grabbing
   }
   h.fist = false;
