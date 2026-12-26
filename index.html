@@ -544,7 +544,7 @@ function move(dt) {
     if (src.hand) {
       const w = input.hand.joints.wrist;
       // only a steady, empty fist counts; height plus reach, measured from your head
-      if (input.steady >= STEADY && w && h.fist && !h.held)
+      if (input.steady >= STEADY && w && h.fist && !h.held && !h.ball)
         swing[src.handedness] = w.position.y - camera.position.y
           + 0.7 * ((w.position.x - camera.position.x) * fwdDir.x + (w.position.z - camera.position.z) * fwdDir.z);
     } else if (src.gamepad && src.handedness === 'left') {
@@ -629,7 +629,7 @@ function kinematic(r) {
 }
 for (const h of Object.values(hands))
   Object.assign(h, { balls: TOUCH.map(() => kinematic(TOUCH_R)), shown: null, held: null, gripping: false, fist: false,
-    offset: new THREE.Vector3(), history: [], closedFor: 0, lostFor: 0, ball: null, ready: false, spawnFor: 0, openFor: 0 });
+    offset: new THREE.Vector3(), history: [], closedFor: 0, lostFor: 0, ball: null, swing: [], throwing: null, cockedAt: -9, cockedFrom: null });
 const feet = kinematic(0.25);                       // so you can kick pylons over
 
 // pushes point p out of the ground and goal posts, returns how far it moved
@@ -746,7 +746,7 @@ function stepPhysics(dt) {
   for (const h of Object.values(hands)) {
     const on = h.group.visible;
     h.lostFor = on ? 0 : h.lostFor + dt;
-    if (h.lostFor > 0.3) { release(h); dropBall(h); h.shown = null; h.gripping = false; h.history.length = 0; }
+    if (h.lostFor > 0.3) { release(h); h.shown = null; h.gripping = false; h.history.length = 0; }
     h.balls.forEach((b, k) => {
       moveBall(b, on && !h.held ? h.bones[TOUCH[k]].position : away, dt);
       b.collisionResponse = b.velocity.length() > 0.9;       // swats hit, gentle reaches don't
@@ -758,7 +758,8 @@ function stepPhysics(dt) {
   for (const py of pylons)
     for (const b of [feet, ...hands.left.balls, ...hands.right.balls])
       if (py.body.sleepState === CANNON.Body.SLEEPING && b.position.distanceTo(py.body.position) < 0.55) py.body.wakeUp();
-  world.step(1 / 120, dt, 8);
+  flyBalls(dt);
+  world.step(1 / 240, dt, 12);
   syncBalls();
   for (const py of pylons) {
     const p = py.body.position;
@@ -768,74 +769,195 @@ function stepPhysics(dt) {
 }
 
 // ---------- footballs ----------
-// Tuck only your thumb into your palm to get a ball. Open your whole hand to let go.
+// Clap hard to get a ball in your right hand. Cock it back and throw.
 const MAX_BALLS = 10, balls = [];
 const leather = canvasTexture(1024, 512, g => {
   g.fillStyle = '#7b3f1d'; g.fillRect(0, 0, 1024, 512);
-  for (let i = 0; i < 9000; i++) { g.fillStyle = i % 2 ? '#6c3517' : '#8a4a25'; g.fillRect(rand() * 1024, rand() * 512, 4, 4); }  // pebbled grain
-  g.fillStyle = '#4d2510'; for (const x of [0, 256, 512, 768, 1022]) g.fillRect(x - 2, 0, 5, 512);           // panel seams
+  for (let i = 0; i < 9000; i++) { g.fillStyle = i % 2 ? '#6c3517' : '#8a4a25'; g.fillRect(rand() * 1024, rand() * 512, 4, 4); }
+  g.fillStyle = '#4d2510'; for (const x of [0, 256, 512, 768, 1022]) g.fillRect(x - 2, 0, 5, 512);
   g.fillStyle = '#f1ede2';
-  g.fillRect(380, 150, 9, 212);                                                                             // laces
+  g.fillRect(380, 150, 9, 212);
   for (let y = 164; y <= 344; y += 26) g.fillRect(354, y, 61, 10);
-  g.fillRect(0, 74, 1024, 14); g.fillRect(0, 424, 1024, 14);                                                // end stripes
+  g.fillRect(0, 74, 1024, 14); g.fillRect(0, 424, 1024, 14);
 });
 const HALF = 0.132, FAT = 0.078;
 const ballShape = new THREE.LatheGeometry([...Array(33).keys()].map(i => {
-  const t = i / 16 - 1;                                  // -1 to 1 along the ball
+  const t = i / 16 - 1;
   return new THREE.Vector2(FAT * Math.pow(Math.max(0, 1 - t * t), 0.8), t * HALF);
 }), 40);
+
+// ---------- flight ----------
+const DRAG = 0.0042;                                   // air drag on a tight spiral
+const MAX_RANGE = 69 * YD;
+function carry(speed, angle) {                         // how far a throw travels, released 2 m up
+  let x = 0, y = 2, vx = speed * Math.cos(angle), vy = speed * Math.sin(angle);
+  const dt = 1 / 240;
+  while (y > FAT) {
+    const k = 1 / (1 + DRAG * Math.hypot(vx, vy) * dt);
+    vx *= k; vy = (vy - 9.81 * dt) * k; x += vx * dt; y += vy * dt;
+  }
+  return x;
+}
+const longest = v => Math.max(...[36, 38, 40, 42, 44, 46].map(a => carry(v, a * Math.PI / 180)));
+let lo = 15, MAX_SPEED = 45;
+for (let i = 0; i < 24; i++) { const v = (lo + MAX_SPEED) / 2; if (longest(v) > MAX_RANGE) MAX_SPEED = v; else lo = v; }
+
+const bounce = new CANNON.Material('ball');
+world.addContactMaterial(new CANNON.ContactMaterial(bounce, world.defaultMaterial, { friction: 0.5, restitution: 0.45 }));
+const EVERYTHING = -1, HANDS = 4;                      // collision groups
+for (const b of [...hands.left.balls, ...hands.right.balls, feet]) b.collisionFilterGroup = HANDS;
+
 function makeBall() {
-  if (balls.length >= MAX_BALLS) {                       // recycle the oldest one that isn't in a hand
-    const i = balls.findIndex(b => !Object.values(hands).some(h => h.ball === b));
+  if (balls.length >= MAX_BALLS) {
+    const i = balls.findIndex(b => hands.right.ball !== b);
     const [old] = balls.splice(i, 1); scene.remove(old.mesh); world.removeBody(old.body);
   }
   const mesh = new THREE.Mesh(ballShape, new THREE.MeshToonMaterial({ map: leather, gradientMap: ramp }));
   scene.add(mesh);
-  const body = new CANNON.Body({ mass: 0.42, linearDamping: 0.05, angularDamping: 0.45 });
+  const body = new CANNON.Body({ mass: 0.42, linearDamping: 0, angularDamping: 0.4, material: bounce, allowSleep: true });
   for (const [y, r] of [[0, FAT], [0.062, 0.056], [-0.062, 0.056], [0.108, 0.024], [-0.108, 0.024]])
     body.addShape(new CANNON.Sphere(r), new CANNON.Vec3(0, y, 0));
   world.addBody(body);
-  const b = { mesh, body }; balls.push(b); return b;
+  const b = { mesh, body, flying: false, spin: 0, age: 1, wobble: 0 };
+  body.addEventListener('collide', () => {             // hit something: the spiral breaks into a tumble
+    if (!b.flying || b.age < 0.05) return;
+    b.flying = false;
+    body.angularVelocity.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 8, (Math.random() - 0.5) * 14);
+  });
+  balls.push(b); return b;
 }
 
-const palmSpot = new THREE.Vector3(), probeAt = new THREE.Vector3();
-function handShape(h) {                                  // where the thumb is, and whether the fingers are straight
-  const p = i => h.bones[i].position;
-  const straight = [[9, 6], [14, 11], [19, 16], [24, 21]].every(([tip, knuckle]) =>
-    p(tip).distanceTo(p(0)) / p(knuckle).distanceTo(p(0)) > 1.4);
-  let reach = 1;                                         // thumb tip to the middle of the palm
-  for (const k of [11, 16]) for (const t of [0.6, 0.8, 1]) reach = Math.min(reach, p(4).distanceTo(probeAt.lerpVectors(p(0), p(k), t)));
-  return { straight, reach };
-}
-function ballControl(h, dt, button) {                    // button: controller A or X, or null for real hands
-  let spawn, letGo;
-  if (button === null) {
-    const { straight, reach } = handShape(h);
-    spawn = straight && reach < 0.047;
-    letGo = straight && reach > 0.065;
-  } else { spawn = button; letGo = !button; }
-
-  h.spawnFor = spawn ? h.spawnFor + dt : 0;
-  h.openFor = letGo ? h.openFor + dt : 0;
-  if (letGo && h.openFor > 0.08) h.ready = true;         // thumb must come back out before the next ball
-  if (!h.ball && !h.held && h.ready && h.spawnFor > 0.1) { h.ball = makeBall(); h.ready = false; h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false; }
-  else if (h.ball && h.openFor > 0.12) dropBall(h);
-
-  if (h.ball) {                                          // sit in the palm
-    const q = h.bones[0].quaternion, { mesh, body } = h.ball;
-    palmSpot.lerpVectors(h.bones[0].position, h.bones[11].position, 0.75).add(probeAt.set(0, -0.087, 0).applyQuaternion(q));
-    body.position.copy(palmSpot);
-    const turn = q.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 2)));  // long side across your palm
-    body.quaternion.set(turn.x, turn.y, turn.z, turn.w);
-    body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0);
-    mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion);
+// keeps a thrown ball nose-first along its path while it spins
+const nose = new THREE.Vector3(), UPY = new THREE.Vector3(0, 1, 0), aim = new THREE.Quaternion(), roll = new THREE.Quaternion(), tip = new THREE.Quaternion();
+function flyBalls(dt) {
+  for (const b of balls) {
+    const { body } = b;
+    b.age += dt;
+    body.collisionFilterMask = b.age < 0.6 ? EVERYTHING & ~HANDS : EVERYTHING;   // your own hand can't swat it on the way out
+    if (!b.flying) continue;
+    const v = body.velocity, speed = v.length();
+    v.scale(1 / (1 + DRAG * speed * dt), v);
+    if (speed < 1) continue;
+    b.spin += dt * 62;                                  // about 10 turns a second
+    aim.setFromUnitVectors(UPY, nose.set(v.x, v.y, v.z).normalize());
+    tip.setFromAxisAngle(tipAxis, b.wobble * Math.exp(-b.age));
+    aim.multiply(roll.setFromAxisAngle(UPY, b.spin)).multiply(tip);
+    body.quaternion.set(aim.x, aim.y, aim.z, aim.w);
+    body.angularVelocity.set(0, 0, 0);
   }
 }
-function dropBall(h) {                                   // just falls, no throwing yet
+const tipAxis = new THREE.Vector3(1, 0, 0);
+
+// ---------- clap ----------
+const clap = { ready: true, history: [], last: null };
+const palmOf = (h, out) => out.lerpVectors(h.bones[0].position, h.bones[11].position, 0.7);
+const palmL = new THREE.Vector3(), palmR = new THREE.Vector3();
+function checkClap(now) {
+  const L = hands.left, R = hands.right;
+  if (L.group.visible && R.group.visible) {
+    const d = palmOf(L, palmL).distanceTo(palmOf(R, palmR));
+    clap.history.push({ t: now, d });
+    while (now - clap.history[0].t > 0.1) clap.history.shift();
+    let closing = 0;
+    for (const s of clap.history) if (now - s.t > 0.02) closing = Math.max(closing, (s.d - d) / (now - s.t));
+    clap.last = { t: now, d, closing };
+    if (d > 0.28) clap.ready = true;
+    if (clap.ready && d < 0.15 && closing > 1.2) giveBall();
+  } else {
+    clap.history.length = 0;                            // the headset often loses a hand right as they meet
+    const c = clap.last;
+    if (clap.ready && c && now - c.t < 0.1 && c.d < 0.27 && c.closing > 1.6) giveBall();
+  }
+}
+function giveBall() {
+  clap.ready = false;
+  const h = hands.right;
+  if (h.ball || h.held) return;
+  h.ball = makeBall(); h.ball.flying = false;
+  h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
+  h.ball.body.position.copy(h.bones[0].position);
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0;
+}
+
+// ---------- holding and throwing ----------
+const headFwd = new THREE.Vector3(), palmNow = new THREE.Vector3(), local = new THREE.Vector3(), seat = new THREE.Vector3();
+const offsetFromHead = new THREE.Vector3(), turnQ = new THREE.Quaternion();
+const layBall = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0.3, 0, 'YXZ'));  // nose forward in your grip
+function handVelocity(h, now) {                        // best-fit speed over the last few frames
+  const pts = h.swing.filter(s => now - s.t < 0.06);
+  if (pts.length < 3) return null;
+  const mt = pts.reduce((a, s) => a + s.t, 0) / pts.length, mp = new THREE.Vector3(), v = new THREE.Vector3();
+  pts.forEach(s => mp.addScaledVector(s.p, 1 / pts.length));
+  let den = 0;
+  for (const s of pts) { v.addScaledVector(local.subVectors(s.p, mp), s.t - mt); den += (s.t - mt) ** 2; }
+  return den > 0 ? v.divideScalar(den) : null;
+}
+function throwControl(now) {
+  checkClap(now);
+  const h = hands.right;
   if (!h.ball) return;
-  const { body } = h.ball; h.ball = null;
+  const { body, mesh } = h.ball;
+  camera.getWorldDirection(headFwd); headFwd.y = 0; headFwd.normalize();
+  camera.getWorldPosition(headAt);
+
+  if (h.group.visible) {
+    palmOf(h, palmNow);
+    turnQ.copy(h.bones[0].quaternion);
+    seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
+    body.position.copy(seat);
+    turnQ.multiply(layBall); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w);
+    offsetFromHead.subVectors(seat, headAt);
+    h.swing.push({ t: now, p: palmNow.clone().sub(rig.position) });   // measured in your own space
+    while (now - h.swing[0].t > 0.25) h.swing.shift();
+
+    // cocked: hand back by your head or shoulder
+    const ahead = local.subVectors(palmNow, headAt).dot(headFwd);
+    if (!h.throwing && ahead < 0.24 && palmNow.y > headAt.y - 0.5) { h.cockedAt = now; h.cockedFrom = palmNow.clone().sub(rig.position); }
+
+    const v = handVelocity(h, now);
+    if (v) {
+      const speed = v.length(), forward = v.dot(headFwd) / (speed || 1);
+      if (!h.throwing && now - h.cockedAt < 1.2 && speed > 1.8 && forward > 0.25)
+        h.throwing = { start: now, peak: 0, sum: new THREE.Vector3(), top: [] };
+      const th = h.throwing;
+      if (th) {
+        if (speed > th.peak) th.peak = speed;
+        th.top.push({ speed, v: v.clone() });
+        const travelled = h.cockedFrom ? local.subVectors(palmNow, rig.position).distanceTo(h.cockedFrom) : 0;
+        if (speed < th.peak * 0.82 || now - th.start > 0.6) {          // arm is slowing down: let it go
+          if (th.peak > 2.2 && travelled > 0.22) launch(h, th);
+          else h.throwing = null;
+        }
+      }
+    }
+  } else {
+    // out of the cameras' sight: keep hold of the ball, or finish a throw already under way
+    if (h.throwing && h.throwing.peak > 2.6) launch(h, h.throwing);
+    else {
+      body.position.copy(seat.copy(headAt).add(offsetFromHead));
+      if (offsetFromHead.dot(headFwd) < 0.3) h.cockedAt = now;
+      h.swing.length = 0; h.throwing = null;
+    }
+  }
+  if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
+}
+function launch(h, th) {
+  const b = h.ball, { body } = b;
+  h.ball = null; h.throwing = null; h.cockedAt = -9;
+  const dir = new THREE.Vector3();                      // where your arm was going at its fastest
+  for (const s of th.top) if (s.speed > th.peak * 0.85) dir.add(s.v);
+  dir.normalize();
+  const power = Math.max(0, Math.min(1, (th.peak - 2) / 5));
+  const speed = 7 + (MAX_SPEED - 7) * Math.pow(power, 1.1);
+  const flat = Math.hypot(dir.x, dir.z);
+  const pitch = Math.max(-0.7, Math.min(0.9, Math.atan2(dir.y, flat) + 0.1));   // a touch of natural loft
+  const out = new THREE.Vector3(dir.x / flat, 0, dir.z / flat).multiplyScalar(Math.cos(pitch) * speed);
+  out.y = Math.sin(pitch) * speed;
   body.type = CANNON.Body.DYNAMIC; body.collisionResponse = true; body.wakeUp();
-  body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0);
+  body.velocity.set(out.x, out.y, out.z);
+  b.flying = true; b.age = 0; b.spin = 0;
+  b.wobble = 0.16 * (1 - power);                        // soft throws wobble a little, hard ones are tight
+  b.thrownAt = speed;
 }
 function syncBalls() {
   for (const { mesh, body } of balls) { mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
@@ -853,17 +975,17 @@ function updateVRHands(now, dt) {
       const j = input.hand.joints;
       // lost or half tracked: hide the glove instead of showing a scrambled one
       if (!input.hand.visible || !NAMES.every(n => j[n] && j[n].visible)) { input.steady = 0; continue; }
-      const jumped = j.wrist.position.distanceTo(input.lastWrist) > 0.2;
+      const jumped = j.wrist.position.distanceTo(input.lastWrist) > 0.35;
       input.lastWrist.copy(j.wrist.position);
       input.steady = jumped ? 0 : input.steady + 1;
-      if (input.steady < STEADY) continue;
+      if (input.steady < (model.ball ? 2 : STEADY)) continue;
       NAMES.forEach((n, i) => {
         if (!j[n]) return;
         j[n].getWorldPosition(model.bones[i].position); j[n].getWorldQuaternion(model.bones[i].quaternion);
       });
       model.group.visible = true;
       const gripping = readGesture(model, null);      // read the real hand first
-      collideHand(model); model.place(); ballControl(model, dt, null); grabAndThrow(model, gripping && !model.ball, now);
+      collideHand(model); model.place(); grabAndThrow(model, gripping && !model.ball, now);
     } else if (src.gripSpace && input.grip.visible) { // controllers
       input.grip.getWorldPosition(wp); input.grip.getWorldQuaternion(wq);
       wq.multiply(tilt.setFromEuler(new THREE.Euler(-0.6, 0, -1.4 * side)));
@@ -874,7 +996,7 @@ function updateVRHands(now, dt) {
       fakePose(model, wp, wq, [thumb, trigger, grip, grip, grip]);
       model.group.visible = true;
       const gripping = readGesture(model, grip > 0.5);
-      collideHand(model); ballControl(model, dt, val(4) > 0.5); grabAndThrow(model, gripping && !model.ball, now);
+      collideHand(model); grabAndThrow(model, gripping && !model.ball, now);
     }
   }
 }
@@ -905,7 +1027,7 @@ function updatePreview(t) {
 
 renderer.setAnimationLoop(time => {
   const dt = Math.min(0.05, Math.max(0.001, (time - lastTime) / 1000)); lastTime = time;
-  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); } else updatePreview(time / 1000);
+  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); throwControl(time / 1000); } else updatePreview(time / 1000);
   stepPhysics(dt);
   for (const name of ['left', 'right']) if (hands[name].group.visible) hands[name].place();
   renderer.render(scene, camera);
@@ -913,7 +1035,7 @@ renderer.setAnimationLoop(time => {
 
 renderer.xr.addEventListener('sessionstart', () => info.style.display = 'none');
 renderer.xr.addEventListener('sessionend', () => { info.style.display = ''; rig.position.set(0, 0, 0); });
-info.textContent = 'Preview mode: drag to look around. On a Quest, tap ENTER VR, then put the controllers down to use your real hands. Make a fist and swing your arm to run.';
+info.textContent = 'Preview mode: drag to look around. On a Quest, tap ENTER VR, then put the controllers down to use your real hands. Make a fist and swing your arm to run. Clap for a ball.';
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
