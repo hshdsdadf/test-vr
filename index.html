@@ -629,7 +629,7 @@ function kinematic(r) {
 }
 for (const h of Object.values(hands))
   Object.assign(h, { balls: TOUCH.map(() => kinematic(TOUCH_R)), shown: null, held: null, gripping: false, fist: false,
-    offset: new THREE.Vector3(), history: [], closedFor: 0, lostFor: 0 });
+    offset: new THREE.Vector3(), history: [], closedFor: 0, lostFor: 0, ball: null, ready: false, spawnFor: 0, openFor: 0 });
 const feet = kinematic(0.25);                       // so you can kick pylons over
 
 // pushes point p out of the ground and goal posts, returns how far it moved
@@ -746,7 +746,7 @@ function stepPhysics(dt) {
   for (const h of Object.values(hands)) {
     const on = h.group.visible;
     h.lostFor = on ? 0 : h.lostFor + dt;
-    if (h.lostFor > 0.3) { release(h); h.shown = null; h.gripping = false; h.history.length = 0; }
+    if (h.lostFor > 0.3) { release(h); dropBall(h); h.shown = null; h.gripping = false; h.history.length = 0; }
     h.balls.forEach((b, k) => {
       moveBall(b, on && !h.held ? h.bones[TOUCH[k]].position : away, dt);
       b.collisionResponse = b.velocity.length() > 0.9;       // swats hit, gentle reaches don't
@@ -759,6 +759,7 @@ function stepPhysics(dt) {
     for (const b of [feet, ...hands.left.balls, ...hands.right.balls])
       if (py.body.sleepState === CANNON.Body.SLEEPING && b.position.distanceTo(py.body.position) < 0.55) py.body.wakeUp();
   world.step(1 / 120, dt, 8);
+  syncBalls();
   for (const py of pylons) {
     const p = py.body.position;
     if (p.y < -3 || Math.abs(p.x) > 100 || Math.abs(p.z - START) > 130) { p.copy(py.home); py.body.velocity.set(0, 0, 0); py.body.quaternion.set(0, 0, 0, 1); }
@@ -766,9 +767,83 @@ function stepPhysics(dt) {
   }
 }
 
+// ---------- footballs ----------
+// Tuck only your thumb into your palm to get a ball. Open your whole hand to let go.
+const MAX_BALLS = 10, balls = [];
+const leather = canvasTexture(1024, 512, g => {
+  g.fillStyle = '#7b3f1d'; g.fillRect(0, 0, 1024, 512);
+  for (let i = 0; i < 9000; i++) { g.fillStyle = i % 2 ? '#6c3517' : '#8a4a25'; g.fillRect(rand() * 1024, rand() * 512, 4, 4); }  // pebbled grain
+  g.fillStyle = '#4d2510'; for (const x of [0, 256, 512, 768, 1022]) g.fillRect(x - 2, 0, 5, 512);           // panel seams
+  g.fillStyle = '#f1ede2';
+  g.fillRect(380, 150, 9, 212);                                                                             // laces
+  for (let y = 164; y <= 344; y += 26) g.fillRect(354, y, 61, 10);
+  g.fillRect(0, 74, 1024, 14); g.fillRect(0, 424, 1024, 14);                                                // end stripes
+});
+const HALF = 0.132, FAT = 0.078;
+const ballShape = new THREE.LatheGeometry([...Array(33).keys()].map(i => {
+  const t = i / 16 - 1;                                  // -1 to 1 along the ball
+  return new THREE.Vector2(FAT * Math.pow(Math.max(0, 1 - t * t), 0.8), t * HALF);
+}), 40);
+function makeBall() {
+  if (balls.length >= MAX_BALLS) {                       // recycle the oldest one that isn't in a hand
+    const i = balls.findIndex(b => !Object.values(hands).some(h => h.ball === b));
+    const [old] = balls.splice(i, 1); scene.remove(old.mesh); world.removeBody(old.body);
+  }
+  const mesh = new THREE.Mesh(ballShape, new THREE.MeshToonMaterial({ map: leather, gradientMap: ramp }));
+  scene.add(mesh);
+  const body = new CANNON.Body({ mass: 0.42, linearDamping: 0.05, angularDamping: 0.45 });
+  for (const [y, r] of [[0, FAT], [0.062, 0.056], [-0.062, 0.056], [0.108, 0.024], [-0.108, 0.024]])
+    body.addShape(new CANNON.Sphere(r), new CANNON.Vec3(0, y, 0));
+  world.addBody(body);
+  const b = { mesh, body }; balls.push(b); return b;
+}
+
+const palmSpot = new THREE.Vector3(), probeAt = new THREE.Vector3();
+function handShape(h) {                                  // where the thumb is, and whether the fingers are straight
+  const p = i => h.bones[i].position;
+  const straight = [[9, 6], [14, 11], [19, 16], [24, 21]].every(([tip, knuckle]) =>
+    p(tip).distanceTo(p(0)) / p(knuckle).distanceTo(p(0)) > 1.4);
+  let reach = 1;                                         // thumb tip to the middle of the palm
+  for (const k of [11, 16]) for (const t of [0.6, 0.8, 1]) reach = Math.min(reach, p(4).distanceTo(probeAt.lerpVectors(p(0), p(k), t)));
+  return { straight, reach };
+}
+function ballControl(h, dt, button) {                    // button: controller A or X, or null for real hands
+  let spawn, letGo;
+  if (button === null) {
+    const { straight, reach } = handShape(h);
+    spawn = straight && reach < 0.047;
+    letGo = straight && reach > 0.065;
+  } else { spawn = button; letGo = !button; }
+
+  h.spawnFor = spawn ? h.spawnFor + dt : 0;
+  h.openFor = letGo ? h.openFor + dt : 0;
+  if (letGo && h.openFor > 0.08) h.ready = true;         // thumb must come back out before the next ball
+  if (!h.ball && !h.held && h.ready && h.spawnFor > 0.1) { h.ball = makeBall(); h.ready = false; h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false; }
+  else if (h.ball && h.openFor > 0.12) dropBall(h);
+
+  if (h.ball) {                                          // sit in the palm
+    const q = h.bones[0].quaternion, { mesh, body } = h.ball;
+    palmSpot.lerpVectors(h.bones[0].position, h.bones[11].position, 0.75).add(probeAt.set(0, -0.087, 0).applyQuaternion(q));
+    body.position.copy(palmSpot);
+    const turn = q.clone().multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, Math.PI / 2)));  // long side across your palm
+    body.quaternion.set(turn.x, turn.y, turn.z, turn.w);
+    body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0);
+    mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion);
+  }
+}
+function dropBall(h) {                                   // just falls, no throwing yet
+  if (!h.ball) return;
+  const { body } = h.ball; h.ball = null;
+  body.type = CANNON.Body.DYNAMIC; body.collisionResponse = true; body.wakeUp();
+  body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0);
+}
+function syncBalls() {
+  for (const { mesh, body } of balls) { mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
+}
+
 // ---------- update hands ----------
 const wp = new THREE.Vector3(), wq = new THREE.Quaternion(), tilt = new THREE.Quaternion();
-function updateVRHands(now) {
+function updateVRHands(now, dt) {
   hands.left.group.visible = hands.right.group.visible = false;
   for (const input of inputs) {
     const src = input.source;
@@ -788,7 +863,7 @@ function updateVRHands(now) {
       });
       model.group.visible = true;
       const gripping = readGesture(model, null);      // read the real hand first
-      collideHand(model); model.place(); grabAndThrow(model, gripping, now);
+      collideHand(model); model.place(); ballControl(model, dt, null); grabAndThrow(model, gripping && !model.ball, now);
     } else if (src.gripSpace && input.grip.visible) { // controllers
       input.grip.getWorldPosition(wp); input.grip.getWorldQuaternion(wq);
       wq.multiply(tilt.setFromEuler(new THREE.Euler(-0.6, 0, -1.4 * side)));
@@ -799,7 +874,7 @@ function updateVRHands(now) {
       fakePose(model, wp, wq, [thumb, trigger, grip, grip, grip]);
       model.group.visible = true;
       const gripping = readGesture(model, grip > 0.5);
-      collideHand(model); grabAndThrow(model, gripping, now);
+      collideHand(model); ballControl(model, dt, val(4) > 0.5); grabAndThrow(model, gripping && !model.ball, now);
     }
   }
 }
@@ -830,7 +905,7 @@ function updatePreview(t) {
 
 renderer.setAnimationLoop(time => {
   const dt = Math.min(0.05, Math.max(0.001, (time - lastTime) / 1000)); lastTime = time;
-  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000); } else updatePreview(time / 1000);
+  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); } else updatePreview(time / 1000);
   stepPhysics(dt);
   for (const name of ['left', 'right']) if (hands[name].group.visible) hands[name].place();
   renderer.render(scene, camera);
