@@ -876,7 +876,7 @@ function giveBall() {
   h.ball = makeBall(); h.ball.flying = false;
   h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
   h.ball.body.position.copy(h.bones[0].position);
-  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9;
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0;
 }
 
 // ---------- holding and throwing ----------
@@ -886,8 +886,8 @@ const headFwd = new THREE.Vector3(), gaze = new THREE.Vector3(), palmNow = new T
 const seat = new THREE.Vector3(), offsetFromHead = new THREE.Vector3(), turnQ = new THREE.Quaternion();
 const layBall = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0.3, 0, 'YXZ'));  // nose forward in your grip
 const clamp = THREE.MathUtils.clamp;
-function handVelocity(h, now) {                         // best-fit speed over the last few frames
-  let pts = h.swing.filter(s => now - s.t < 0.055);
+function handVelocity(h, now, span = 0.055) {           // best-fit speed over the last few frames
+  let pts = h.swing.filter(s => now - s.t < span);
   if (pts.length < 3) pts = h.swing.slice(-3).filter(s => now - s.t < 0.25);   // bridge a blink in tracking
   if (pts.length < 2) return null;
   const mt = pts.reduce((a, s) => a + s.t, 0) / pts.length, mp = new THREE.Vector3(), v = new THREE.Vector3();
@@ -910,8 +910,9 @@ function throwControl(now) {
   camera.getWorldDirection(gaze);
   headFwd.set(gaze.x, 0, gaze.z).normalize();
   camera.getWorldPosition(headAt);
+  if (h.tracked) return handThrow(h, now);
 
-  if (h.group.visible) {
+  if (h.group.visible) {      // controllers
     palmOf(h, palmNow);
     turnQ.copy(h.bones[0].quaternion);
     seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
@@ -964,13 +965,83 @@ function throwControl(now) {
   }
   if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
 }
-function launch(h, th) {
+// bare hands: the cameras can't see behind your head, so the whole throw happens where they can
+const HANDTHROW = { easy: 1.5, hardest: 6.5 };          // shorter motion than a full windup, so less hand speed needed
+function handThrow(h, now) {
+  const { body, mesh } = h.ball;
+  let ahead, gap = 0;
+  if (h.group.visible) {
+    palmOf(h, palmNow);
+    const at = palmNow.clone().sub(rig.position), last = h.swing[h.swing.length - 1];
+    gap = now - h.seen;
+    // a single wild jump is a tracking glitch, not your arm
+    if (last && gap < 0.05 && at.distanceTo(last.p) / Math.max(now - last.t, 1 / 30) > 16 && ++h.glitches < 3) return;
+    h.glitches = 0; h.seen = now;
+    if (gap > 0.08) h.swing.length = 0;               // don't measure speed across a blind spot
+
+    turnQ.copy(h.bones[0].quaternion);
+    seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
+    turnQ.multiply(layBall);
+    const smooth = !h.throwing && body.position.distanceTo(seat) < 0.2;   // steady in your hand
+    if (smooth) {
+      body.position.set(THREE.MathUtils.lerp(body.position.x, seat.x, 0.5), THREE.MathUtils.lerp(body.position.y, seat.y, 0.5), THREE.MathUtils.lerp(body.position.z, seat.z, 0.5));
+      aim.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w).slerp(turnQ, 0.3);
+      body.quaternion.set(aim.x, aim.y, aim.z, aim.w);
+    } else { body.position.copy(seat); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w); }
+    offsetFromHead.subVectors(seat, headAt);
+    h.swing.push({ t: now, p: at });
+    while (now - h.swing[0].t > 0.4) h.swing.shift();
+    ahead = local.subVectors(palmNow, headAt).dot(headFwd);
+  } else {
+    body.position.copy(seat.copy(headAt).add(offsetFromHead));
+    ahead = offsetFromHead.dot(headFwd);
+  }
+
+  // ready: ball held up beside your face (or you took it back out of sight from up there)
+  const up = (h.group.visible ? palmNow.y - headAt.y : offsetFromHead.y) > -0.3;
+  if (!h.throwing && up && ahead < 0.32 && (h.group.visible ? gap < 0.08 : now - h.cockedAt < 0.2 || h.upFor > 0.1)) {
+    if (now - h.cockedAt > 0.2) { h.upFor = 0; h.back = ahead; }
+    h.upFor += Math.min(now - h.cockedAt, 0.05);
+    h.back = Math.min(h.back, ahead);
+    h.cockedAt = now;
+  }
+  const ready = h.upFor > 0.1 && now - h.cockedAt < 0.7;
+  mesh.material.emissive.setHex(ready && !h.throwing ? 0x2f7d32 : 0);     // green = ready to throw
+
+  if (h.group.visible) {
+    // lost during the throw and found again out in front: still throw it
+    if (!h.throwing && ready && gap > 0.08 && gap < 0.7 && ahead - h.back > 0.25 && ahead > 0.2) {
+      const push = clamp((ahead - h.back) / Math.min(gap, 0.2) * 1.4, 2.5, 4);
+      const th = newThrow(now); addMoment(th, gaze.clone().multiplyScalar(push)); launch(h, th, HANDTHROW); return;
+    }
+    const v = handVelocity(h, now, 0.07);
+    if (v) {
+      const speed = v.length(), forward = v.dot(headFwd);
+      if (!h.throwing && ready && speed > 1.5 && forward > 0.45 * speed && v.y > -0.75 * speed) h.throwing = newThrow(now);
+      const th = h.throwing;
+      if (th) {
+        addMoment(th, v);
+        const gained = ahead - h.back;
+        const let_go = (gained > 0.2 && ahead > 0.2 && speed < th.peak * 0.93) || (gained > 0.32 && ahead > 0.54);
+        if (let_go || speed < th.peak * 0.5 || now - th.start > 0.5) {
+          if (gained > 0.15 && th.peak > 2) launch(h, th, HANDTHROW);
+          else { h.throwing = null; h.cockedAt = -9; }
+        }
+      }
+    }
+  } else if (h.throwing && now - h.seen > 0.1) {
+    if (h.throwing.peak > 2) return launch(h, h.throwing, HANDTHROW);
+    h.throwing = null;
+  }
+  if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
+}
+function launch(h, th, range = THROW) {
   const b = h.ball, { body } = b;
   h.ball = null; h.throwing = null; h.cockedAt = -9;
   // strength: average of your three fastest moments, so one tracking blip can't launch a bomb
   const top = th.speeds.sort((a, c) => c - a).slice(0, 3);
   const peak = top.reduce((a, c) => a + c, 0) / top.length;
-  const power = clamp((peak - THROW.easy) / (THROW.hardest - THROW.easy), 0, 1);
+  const power = clamp((peak - range.easy) / (range.hardest - range.easy), 0, 1);
   const speed = 6 + (MAX_SPEED - 6) * Math.pow(power, 1.1);
 
   // left and right: where you're looking. A normal follow-through across your body is ignored;
@@ -979,12 +1050,13 @@ function launch(h, th) {
   let yaw = Math.atan2(look.x, look.z);
   const turn = Math.atan2(move.x, move.z) - yaw, off = Math.atan2(Math.sin(turn), Math.cos(turn));   // + is left
   const free = off > 0 ? 0.95 : 0.55;
-  yaw += Math.sign(off) * Math.min(0.7, Math.max(0, Math.abs(off) - free) * 0.8);
+  if (range === THROW) yaw += Math.sign(off) * Math.min(0.7, Math.max(0, Math.abs(off) - free) * 0.8);
 
   // height: harder throws arc more, then your arm angle and your eyes nudge it
   const armPitch = clamp(Math.atan2(move.y, Math.hypot(move.x, move.z)), -0.5, 0.6);
-  const pitch = clamp(0.14 + 0.42 * power + 0.25 * armPitch + 0.5 * Math.asin(clamp(look.y, -1, 1)), -0.05, 0.75);
+  const pitch = clamp(0.14 + 0.42 * power + (range === THROW ? 0.25 : 0.1) * armPitch + 0.5 * Math.asin(clamp(look.y, -1, 1)), -0.05, 0.75);
 
+  b.mesh.material.emissive.setHex(0);
   body.type = CANNON.Body.DYNAMIC; body.collisionResponse = true; body.wakeUp();
   body.velocity.set(Math.sin(yaw) * Math.cos(pitch) * speed, Math.sin(pitch) * speed, Math.cos(yaw) * Math.cos(pitch) * speed);
   b.flying = true; b.age = 0; b.spin = 0;
@@ -1002,6 +1074,7 @@ function updateVRHands(now, dt) {
     const src = input.source;
     if (!src || !hands[src.handedness]) continue;
     const model = hands[src.handedness], side = src.handedness === 'left' ? -1 : 1;
+    model.tracked = !!src.hand;
     if (src.hand) {                                   // real finger tracking
       const j = input.hand.joints;
       // lost or half tracked: hide the glove instead of showing a scrambled one
