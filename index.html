@@ -10,7 +10,8 @@
 </style>
 <script type="importmap">
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+"cannon-es":"https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"}}
 </script>
 </head>
 <body>
@@ -18,6 +19,7 @@
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as CANNON from 'cannon-es';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
 
 const info = document.getElementById('info');
@@ -110,11 +112,6 @@ function padTexture() {
     g.strokeStyle = '#17141f'; g.lineWidth = 8; g.beginPath(); g.moveTo(x, 150); g.lineTo(x, 885); g.stroke();
     g.strokeStyle = '#fff'; g.lineWidth = 4; g.setLineDash([18, 14]); g.beginPath(); g.moveTo(x + 18, 160); g.lineTo(x + 18, 875); g.stroke(); g.setLineDash([]);
   }
-  for (const x of [128, 384, 640, 896]) {         // lightning bolt, matching your gloves
-    g.beginPath();
-    [[20, -230], [-70, 20], [-8, 12], [-38, 230], [75, -40], [10, -28]].forEach(([dx, dy], i) => g[i ? 'lineTo' : 'moveTo'](x + dx, 515 + dy));
-    g.closePath(); g.fillStyle = '#ffd21f'; g.strokeStyle = '#17141f'; g.lineWidth = 18; g.stroke(); g.fill();
-  }
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
 }
 const PAD_BACK = 1.8, PAD_R = 0.42, padMap = padTexture();
@@ -127,8 +124,6 @@ for (const s of [-1, 1]) {                        // s = which end
   for (const x of [-2.82, 2.82]) {
     pole(0.065, 10.7, post, x, 3.05 + 5.35, 0);
     solid(new THREE.SphereGeometry(0.1, 16, 12), yellow, new THREE.SphereGeometry(0.125, 16, 12), post).position.set(x, 3.05, 0);
-    const flag = solid(new THREE.BoxGeometry(0.75, 0.16, 0.015), orange, new THREE.BoxGeometry(0.79, 0.2, 0.01), post);
-    flag.position.set(x + 0.43, 13.65, 0);
   }
   // thick padding around the base
   const pad = new THREE.Mesh(new THREE.CylinderGeometry(PAD_R, PAD_R, 1.85, 40, 1, true), new THREE.MeshBasicMaterial({ map: padMap }));
@@ -141,11 +136,6 @@ for (const s of [-1, 1]) {                        // s = which end
   }
   const top = new THREE.Mesh(new THREE.CircleGeometry(PAD_R - 0.04, 40), mat(0xd9262e));
   top.rotation.x = -Math.PI / 2; top.position.set(0, 1.88, PAD_BACK); post.add(top);
-  // pylons
-  for (const x of [-HALF_W, HALF_W]) for (const z of [-10 * YD, 0]) {
-    const py = solid(new THREE.BoxGeometry(0.11, 0.46, 0.11), orange, new THREE.BoxGeometry(0.14, 0.49, 0.14), post);
-    py.position.set(x, 0.23, z);
-  }
 }
 
 // ---------- helpers ----------
@@ -218,21 +208,10 @@ const vertexShader = `
   }`.replace('uniform float grow;', 'uniform float grow; varying vec3 vNormalW;');
 
 const fragmentShader = `
-  uniform vec3 J[25]; uniform vec4 bolt[2]; uniform float mirror;
+  uniform vec3 J[25];
   varying vec3 vRest; varying vec3 vNormalW; varying float vDorsal; varying float vSide;
   float seg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)); }
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-  float boltShape(vec2 p) {                       // lightning bolt, p in -1..1
-    vec2 v[6]; v[0]=vec2(0.15,1.0); v[1]=vec2(-0.6,-0.1); v[2]=vec2(-0.08,-0.05); v[3]=vec2(-0.25,-1.0); v[4]=vec2(0.6,0.2); v[5]=vec2(0.06,0.14);
-    float d = dot(p - v[0], p - v[0]), s = 1.0;
-    for (int i = 0, j = 5; i < 6; j = i, i++) {
-      vec2 e = v[j] - v[i], w = p - v[i], b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
-      d = min(d, dot(b, b));
-      bvec3 c = bvec3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
-      if (all(c) || all(not(c))) s = -s;
-    }
-    return s * sqrt(d);
-  }
   void main() {
     vec3 red = vec3(0.93, 0.11, 0.14), dark = vec3(0.10, 0.09, 0.13), white = vec3(0.97, 0.96, 0.92),
          yellow = vec3(1.0, 0.80, 0.08), inkc = vec3(0.07, 0.05, 0.08);
@@ -247,7 +226,7 @@ const fragmentShader = `
     float dash = step(0.45, fract((vRest.z + vRest.x) * 260.0));
     col = mix(col, white, (1.0 - smoothstep(0.012, 0.02, abs(vSide - 0.54))) * dash * (1.0 - sidePanel));
     col = mix(col, inkc, 1.0 - smoothstep(0.012, 0.012 + px * 120.0, abs(vSide - 0.64)));
-    // back of hand: padded knuckle guards and a lightning bolt
+    // back of hand: padded knuckle guards
     float back = smoothstep(0.35, 0.5, vDorsal);
     float pad = 1e3, pad2 = 1e3;
     for (int f = 0; f < 4; f++) {
@@ -262,10 +241,6 @@ const fragmentShader = `
     padCol = mix(padCol, inkc, step(0.8, fract(vRest.z * 420.0)) * step(-0.0022, d) * 0.0);
     col = mix(col, padCol, back * (1.0 - smoothstep(-px, px, d)));
     col = mix(col, inkc, back * (1.0 - smoothstep(0.0009, 0.0009 + px, abs(d))));
-    vec2 bp = (p - bolt[0].xy) / bolt[0].zw; bp.x *= mirror;
-    float bd = boltShape(bp) * bolt[0].z;
-    col = mix(col, yellow, back * (1.0 - smoothstep(-px, px, bd)));
-    col = mix(col, inkc, back * (1.0 - smoothstep(0.0012, 0.0012 + px, abs(bd))));
     // grippy palm with tacky dots
     float palm = smoothstep(0.22, 0.3, -vDorsal);
     vec2 g = p * 260.0; g.x += 0.5 * mod(floor(g.y), 2.0);
@@ -330,10 +305,7 @@ async function makeGlove(b64, handed) {
   geo.setAttribute('side', new THREE.BufferAttribute(side, 1));
 
   const toHand = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(invWrist));
-  const center = V().addVectors(J[11], J[10]).multiplyScalar(0.5).lerp(J[0], 0.18);
-  const uniforms = { grow: { value: THICK }, toHand: { value: toHand }, origin: { value: origin }, J: { value: J },
-    mirror: { value: handed === 'right' ? 1 : -1 },
-    bolt: { value: [new THREE.Vector4(center.x, center.z, 0.021, -0.027), new THREE.Vector4()] } };
+  const uniforms = { grow: { value: THICK }, toHand: { value: toHand }, origin: { value: origin }, J: { value: J } };
   mesh.material = new THREE.ShaderMaterial({ uniforms, vertexShader, fragmentShader });
   const outline = mesh.clone();
   outline.material = new THREE.ShaderMaterial({ side: THREE.BackSide,
@@ -408,21 +380,30 @@ const hands = { left: await makeGlove(LEFT_GLB, 'left'), right: await makeGlove(
 hands.left.handed = 'left'; hands.right.handed = 'right';
 
 // ---------- running ----------
-// Pump your arms like a sprinter: one hand goes up while the other goes down.
+// Make a fist and swing it like a sprinter. One arm is enough, open hands never move you.
 function makeRunner() {
-  const last = { left: null, right: null }, vel = { left: 0, right: 0 };
-  let power = 0, speed = 0;
-  return function (dt, left, right) {          // hand height below the head, or null if not tracked
-    for (const [n, y] of [['left', left], ['right', right]]) {
-      vel[n] = (y === null || last[n] === null) ? 0 : Math.max(-4, Math.min(4, (y - last[n]) / dt));
-      last[n] = y;
+  const arm = () => ({ dir: 0, peak: 0, from: 0, t: 0, strokes: 0, power: 0 });
+  const arms = { left: arm(), right: arm() };
+  let speed = 0;
+  return function (dt, left, right) {      // swing position of each fist, or null when not a tracked fist
+    let power = 0;
+    for (const [name, v] of [['left', left], ['right', right]]) {
+      const a = arms[name];
+      if (v === null) { Object.assign(a, arm()); continue; }
+      if (!a.dir) { a.dir = 1; a.peak = a.from = v; continue; }
+      a.t += dt;
+      if ((v - a.peak) * a.dir > 0) a.peak = v;
+      else if ((a.peak - v) * a.dir > 0.05) {            // the swing turned around
+        const size = Math.abs(a.peak - a.from);
+        if (size > 0.13 && a.t > 0.12 && a.t < 0.65) { a.strokes++; a.power = size / a.t; }
+        else a.strokes = 0;
+        a.from = a.peak; a.peak = v; a.dir = -a.dir; a.t = 0;
+      }
+      if (a.t > 0.55) a.strokes = 0;                     // stopped swinging
+      if (a.strokes >= 2) power = Math.max(power, a.power);
     }
-    const swing = Math.min(Math.abs(vel.left), Math.abs(vel.right));
-    const pumping = vel.left * vel.right < 0 && swing > 0.3;
-    if (pumping) power = Math.max(swing, power * Math.exp(-dt * 3));
-    else power *= Math.exp(-dt * 4);           // carries through the top of each swing
-    const target = power > 0.2 ? Math.min(6, 1 + power * 3) : 0;
-    speed += (target - speed) * Math.min(1, dt * (target > speed ? 5 : 9));
+    const target = power ? Math.min(6, 1.2 + power * 3) : 0;
+    speed += (target - speed) * Math.min(1, dt * (target > speed ? 5 : 10));
     return speed < 0.05 ? 0 : speed;
   };
 }
@@ -430,20 +411,24 @@ const STEADY = 8;                              // good frames needed before a ha
 const runner = makeRunner(), fwdDir = new THREE.Vector3(), headAt = new THREE.Vector3();
 let lastTime = 0;
 function move(dt) {
-  const height = { left: null, right: null };
+  const swing = { left: null, right: null };
   let stickX = 0, stickY = 0;
+  camera.getWorldDirection(fwdDir); fwdDir.y = 0; fwdDir.normalize();
   for (const input of inputs) {
     const src = input.source;
     if (!src || !hands[src.handedness]) continue;
+    const h = hands[src.handedness];
     if (src.hand) {
       const w = input.hand.joints.wrist;
-      if (input.steady >= STEADY && w) height[src.handedness] = w.position.y - camera.position.y;
+      // only a steady, empty fist counts; height plus reach, measured from your head
+      if (input.steady >= STEADY && w && h.fist && !h.held)
+        swing[src.handedness] = w.position.y - camera.position.y
+          + 0.7 * ((w.position.x - camera.position.x) * fwdDir.x + (w.position.z - camera.position.z) * fwdDir.z);
     } else if (src.gamepad && src.handedness === 'left') {
       stickX = src.gamepad.axes[2] || 0; stickY = src.gamepad.axes[3] || 0;
     }
   }
-  const speed = runner(dt, height.left, height.right);
-  camera.getWorldDirection(fwdDir); fwdDir.y = 0; fwdDir.normalize();
+  const speed = runner(dt, swing.left, swing.right);
   let dx = fwdDir.x * speed, dz = fwdDir.z * speed;         // run where you look
   if (Math.hypot(stickX, stickY) > 0.15) {                   // controllers: left thumbstick
     dx = (-fwdDir.z * stickX - fwdDir.x * stickY) * 4;
@@ -452,7 +437,7 @@ function move(dt) {
   // stay on the field (measured from your head) and don't run through the goal post padding
   camera.getWorldPosition(headAt);
   let nx = headAt.x + dx * dt, nz = headAt.z + dz * dt;
-  if (dx || dz) {
+  {
     nx = Math.max(-HALF_W - 1.5, Math.min(HALF_W + 1.5, nx));
     nz = Math.max(START - END - 4, Math.min(START + END + 4, nz));
     for (const s of [-1, 1]) {
@@ -464,9 +449,176 @@ function move(dt) {
   rig.updateMatrixWorld(true);
 }
 
+// ---------- physics ----------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.81, 0), allowSleep: true });
+world.defaultContactMaterial.friction = 0.6;
+world.defaultContactMaterial.restitution = 0.25;
+const ground = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+ground.quaternion.setFromEuler(-Math.PI / 2, 0, 0); world.addBody(ground);
+
+// solid parts of the goal posts: a = start, b = end, r = thickness
+const solids = [];
+for (const s of [-1, 1]) {
+  const z = START + s * END, at = (x, y, back = 0) => new THREE.Vector3(x, y, z + s * back);
+  const add = (a, b, r) => solids.push({ a, b, r });
+  add(at(0, 0, PAD_BACK), at(0, 1.9, PAD_BACK), PAD_R);
+  const neck = [at(0, 1.6, PAD_BACK), at(0, 2.45, 1.55), at(0, 2.93, 0.8), at(0, 3.05)];
+  for (let i = 1; i < neck.length; i++) add(neck[i - 1], neck[i], 0.11);
+  add(at(-2.82, 3.05), at(2.82, 3.05), 0.085);
+  for (const x of [-2.82, 2.82]) add(at(x, 3.05), at(x, 13.75), 0.065);
+}
+for (const { a, b, r } of solids) {
+  const d = new THREE.Vector3().subVectors(b, a), len = d.length();
+  const body = new CANNON.Body({ mass: 0, shape: new CANNON.Cylinder(r, r, len, 12) });
+  body.position.set((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
+  const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  body.quaternion.set(q.x, q.y, q.z, q.w);
+  world.addBody(body);
+}
+
+// pylons you can bump, pick up and throw
+const pylons = [];
+const spots = [[-0.7, -1.1], [0.7, -1.1]];              // two practice pylons right by you
+for (const s of [-1, 1]) for (const x of [-HALF_W, HALF_W]) for (const line of [GOAL, END]) spots.push([x, START + s * line]);
+for (const [x, z] of spots) {
+  const mesh = solid(new THREE.BoxGeometry(0.11, 0.46, 0.11), orange, new THREE.BoxGeometry(0.135, 0.485, 0.135), scene);
+  const body = new CANNON.Body({ mass: 0.4, shape: new CANNON.Box(new CANNON.Vec3(0.055, 0.23, 0.055)),
+    linearDamping: 0.05, angularDamping: 0.2, sleepSpeedLimit: 0.15, sleepTimeLimit: 0.5 });
+  const home = new CANNON.Vec3(x, 0.231, z);
+  body.position.copy(home); world.addBody(body); body.sleep();
+  mesh.position.copy(body.position);
+  pylons.push({ mesh, body, home, holder: null });
+}
+
+// each hand is a set of balls that shove things around
+const TOUCH = [0, 4, 7, 9, 11, 12, 14, 17, 19, 22, 24], TOUCH_R = 0.016;
+function kinematic(r) {
+  const b = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC, shape: new CANNON.Sphere(r), allowSleep: false });
+  b.position.set(0, -50, 0); world.addBody(b); return b;
+}
+for (const h of Object.values(hands))
+  Object.assign(h, { balls: TOUCH.map(() => kinematic(TOUCH_R)), shown: null, held: null, gripping: false, fist: false,
+    offset: new THREE.Vector3(), history: [] });
+const feet = kinematic(0.25);                       // so you can kick pylons over
+
+// pushes point p out of the ground and goal posts, returns how far it moved
+const ab = new THREE.Vector3(), near = new THREE.Vector3(), out = new THREE.Vector3();
+function pushOut(p, r) {
+  if (p.y < r) p.y = r;
+  for (const { a, b, r: rr } of solids) {
+    ab.subVectors(b, a);
+    const t = Math.max(0, Math.min(1, out.subVectors(p, a).dot(ab) / ab.lengthSq()));
+    near.copy(a).addScaledVector(ab, t);
+    const d = out.subVectors(p, near).length();
+    if (d < r + rr && d > 1e-5) p.addScaledVector(out, (r + rr - d) / d);
+  }
+}
+// The real hand can pass through things, so the glove you see is stopped at the surface.
+const probe = new THREE.Vector3(), before = new THREE.Vector3(), want = new THREE.Vector3(), at = new THREE.Vector3();
+function collideHand(h) {
+  const wrist = h.bones[0].position;
+  want.copy(wrist);
+  at.copy(h.shown && h.shown.distanceTo(want) < 0.6 ? h.shown : want);
+  const steps = Math.max(1, Math.ceil(at.distanceTo(want) / 0.02));      // small steps so fast hands can't skip through
+  const move = new THREE.Vector3().subVectors(want, at).divideScalar(steps);
+  for (let s = 0; s < steps; s++) {
+    at.add(move);
+    for (let pass = 0; pass < 2; pass++) for (const i of TOUCH) {
+      probe.subVectors(h.bones[i].position, want).add(at); before.copy(probe);
+      pushOut(probe, TOUCH_R);
+      at.add(probe.sub(before));
+    }
+  }
+  h.shown = (h.shown || new THREE.Vector3()).copy(at);
+  h.offset.subVectors(at, want);
+  h.bones.forEach(b => b.position.add(h.offset));
+}
+
+const palmAt = new THREE.Vector3(), rel = new THREE.Vector3(), inv = new THREE.Quaternion(), pq = new THREE.Quaternion();
+function readGesture(h, pressed) {                  // pressed: controller grip button, or null for real hands
+  const p = i => h.bones[i].position;
+  if (pressed === null) {
+    const reach = (p(9).distanceTo(p(0)) + p(14).distanceTo(p(0)) + p(19).distanceTo(p(0)) + p(24).distanceTo(p(0))) / 4;
+    const curl = reach / p(11).distanceTo(p(0)), pinch = p(4).distanceTo(p(9));
+    h.fist = curl < (h.fist ? 1.45 : 1.3);
+    return h.fist || pinch < (h.gripping ? 0.045 : 0.025);
+  }
+  h.fist = false;
+  return pressed;
+}
+function grabAndThrow(h, gripping, now) {
+  palmAt.lerpVectors(h.bones[0].position, h.bones[11].position, 0.7);
+  const wristQ = h.bones[0].quaternion;
+  h.history.push({ t: now, p: palmAt.clone() });
+  while (h.history.length > 2 && now - h.history[0].t > 0.1) h.history.shift();
+
+  if (gripping && !h.gripping && !h.held) {        // just closed your hand: grab the closest pylon in reach
+    let best = null, bestD = 0.16;
+    for (const py of pylons) {
+      pq.copy(py.body.quaternion); rel.copy(palmAt).sub(py.body.position).applyQuaternion(inv.copy(pq).invert());
+      rel.y -= Math.max(-0.23, Math.min(0.23, rel.y));
+      const d = rel.length();
+      if (d < bestD) { best = py; bestD = d; }
+    }
+    if (best) {
+      if (best.holder) best.holder.held = null;
+      best.holder = h; h.held = best;
+      inv.copy(wristQ).invert();
+      best.gripPos = new THREE.Vector3().copy(best.body.position).sub(h.bones[0].position).applyQuaternion(inv);
+      best.gripRot = inv.clone().multiply(pq.copy(best.body.quaternion));
+      best.body.type = CANNON.Body.KINEMATIC; best.body.collisionResponse = false; best.body.wakeUp();
+    }
+  } else if (!gripping && h.held) release(h);
+  h.gripping = gripping;
+
+  if (h.held) {
+    const py = h.held;
+    rel.copy(py.gripPos).applyQuaternion(wristQ).add(h.bones[0].position);
+    pq.copy(wristQ).multiply(py.gripRot);
+    py.body.position.copy(rel); py.body.quaternion.copy(pq);
+    py.body.velocity.set(0, 0, 0); py.body.angularVelocity.set(0, 0, 0);
+  }
+}
+function release(h) {
+  const py = h.held; if (!py) return;
+  h.held = null; py.holder = null;
+  py.body.type = CANNON.Body.DYNAMIC; py.body.collisionResponse = true; py.body.wakeUp();
+  const a = h.history[0], b = h.history[h.history.length - 1], dt = b.t - a.t;
+  if (dt > 0) {                                     // throw with the speed your hand had
+    const v = new THREE.Vector3().subVectors(b.p, a.p).divideScalar(dt).multiplyScalar(1.25).clampLength(0, 25);
+    py.body.velocity.set(v.x, v.y, v.z);
+    py.body.angularVelocity.set(v.z * 1.5, 0, -v.x * 1.5);
+  }
+}
+function moveBall(b, p, dt) {
+  const jump = Math.hypot(p.x - b.position.x, p.y - b.position.y, p.z - b.position.z);
+  if (jump > 0.5) { b.position.copy(p); b.velocity.set(0, 0, 0); return; }
+  b.velocity.set((p.x - b.position.x) / dt, (p.y - b.position.y) / dt, (p.z - b.position.z) / dt);
+}
+const away = new THREE.Vector3(0, -50, 0);
+function stepPhysics(dt) {
+  for (const h of Object.values(hands)) {
+    const on = h.group.visible;
+    if (!on) { release(h); h.shown = null; h.gripping = true; h.history.length = 0; }
+    h.balls.forEach((b, k) => moveBall(b, on && !h.held ? h.bones[TOUCH[k]].position : away, dt));
+  }
+  camera.getWorldPosition(headAt);
+  moveBall(feet, rel.set(headAt.x, 0.25, headAt.z), dt);
+  // hands moving near a resting pylon wake it up
+  for (const py of pylons)
+    for (const b of [feet, ...hands.left.balls, ...hands.right.balls])
+      if (py.body.sleepState === CANNON.Body.SLEEPING && b.position.distanceTo(py.body.position) < 0.55) py.body.wakeUp();
+  world.step(1 / 120, dt, 8);
+  for (const py of pylons) {
+    const p = py.body.position;
+    if (p.y < -3 || Math.abs(p.x) > 100 || Math.abs(p.z - START) > 130) { p.copy(py.home); py.body.velocity.set(0, 0, 0); py.body.quaternion.set(0, 0, 0, 1); }
+    py.mesh.position.copy(p); py.mesh.quaternion.copy(py.body.quaternion);
+  }
+}
+
 // ---------- update hands ----------
 const wp = new THREE.Vector3(), wq = new THREE.Quaternion(), tilt = new THREE.Quaternion();
-function updateVRHands() {
+function updateVRHands(now) {
   hands.left.group.visible = hands.right.group.visible = false;
   for (const input of inputs) {
     const src = input.source;
@@ -485,6 +637,8 @@ function updateVRHands() {
         j[n].getWorldPosition(model.bones[i].position); j[n].getWorldQuaternion(model.bones[i].quaternion);
       });
       model.group.visible = true;
+      const gripping = readGesture(model, null);      // read the real hand first
+      collideHand(model); model.place(); grabAndThrow(model, gripping, now);
     } else if (src.gripSpace && input.grip.visible) { // controllers
       input.grip.getWorldPosition(wp); input.grip.getWorldQuaternion(wq);
       wq.multiply(tilt.setFromEuler(new THREE.Euler(-0.6, 0, -1.4 * side)));
@@ -494,6 +648,8 @@ function updateVRHands() {
       const thumb = btn.slice(3).some(x => x.touched) ? 0.8 : 0.1;
       fakePose(model, wp, wq, [thumb, trigger, grip, grip, grip]);
       model.group.visible = true;
+      const gripping = readGesture(model, grip > 0.5);
+      collideHand(model); grabAndThrow(model, gripping, now);
     }
   }
 }
@@ -524,14 +680,15 @@ function updatePreview(t) {
 
 renderer.setAnimationLoop(time => {
   const dt = Math.min(0.05, Math.max(0.001, (time - lastTime) / 1000)); lastTime = time;
-  if (renderer.xr.isPresenting) { move(dt); updateVRHands(); } else updatePreview(time / 1000);
+  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000); } else updatePreview(time / 1000);
+  stepPhysics(dt);
   for (const name of ['left', 'right']) if (hands[name].group.visible) hands[name].place();
   renderer.render(scene, camera);
 });
 
 renderer.xr.addEventListener('sessionstart', () => info.style.display = 'none');
 renderer.xr.addEventListener('sessionend', () => { info.style.display = ''; rig.position.set(0, 0, 0); });
-info.textContent = 'Preview mode: drag to look around. On a Quest, tap ENTER VR, then put the controllers down to use your real hands. Pump your arms to run.';
+info.textContent = 'Preview mode: drag to look around. On a Quest, tap ENTER VR, then put the controllers down to use your real hands. Make a fist and swing your arm to run.';
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
