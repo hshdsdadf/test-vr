@@ -185,7 +185,7 @@ const NAMES = ['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-pha
 for (const f of ['index', 'middle', 'ring', 'pinky'])
   for (const p of ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip']) NAMES.push(`${f}-finger-${p}`);
 const FINGERS = [0, 1, 2, 3, 4];
-const THICK = 0.0032, LINE = 0.0022;
+const THICK = 0.0032, LINE = 0.0011;
 const V = () => new THREE.Vector3(), Q = () => new THREE.Quaternion();
 
 const vertexShader = `
@@ -204,57 +204,111 @@ const vertexShader = `
     #include <skinning_vertex>
     vec4 mv = modelViewMatrix * vec4(transformed, 1.0);
     vView = -mv.xyz; vPos = transformed; vNormalW = normalize(mat3(modelMatrix) * objectNormal);
+    vPosW = (modelMatrix * vec4(transformed, 1.0)).xyz;
     gl_Position = projectionMatrix * mv;
-  }`.replace('uniform float grow;', 'uniform float grow; varying vec3 vNormalW;');
+  }`.replace('uniform float grow;', 'uniform float grow; varying vec3 vNormalW; varying vec3 vPosW;');
 
 const fragmentShader = `
   uniform vec3 J[25];
-  varying vec3 vRest; varying vec3 vNormalW; varying float vDorsal; varying float vSide;
+  varying vec3 vRest; varying vec3 vNormalW; varying vec3 vPosW; varying float vDorsal; varying float vSide;
   float seg(vec2 p, vec2 a, vec2 b) { vec2 pa = p - a, ba = b - a; return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)); }
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+  float hex(vec2 p) {                              // distance from the middle of a honeycomb cell, 0.5 at its edge
+    vec2 r = vec2(1.0, 1.732), a = mod(p, r) - r * 0.5, b = mod(p - r * 0.5, r) - r * 0.5;
+    vec2 g = abs(dot(a, a) < dot(b, b) ? a : b);
+    return max(g.x, dot(g, vec2(0.5, 0.866)));
+  }
+  float fill(float d, float px) { return 1.0 - smoothstep(-px, px, d); }        // inside a shape
+  float line(float d, float w, float px) { return 1.0 - smoothstep(w, w + px, abs(d)); }
   void main() {
-    vec3 red = vec3(0.93, 0.11, 0.14), dark = vec3(0.10, 0.09, 0.13), white = vec3(0.97, 0.96, 0.92),
-         yellow = vec3(1.0, 0.80, 0.08), inkc = vec3(0.07, 0.05, 0.08);
+    vec3 black = vec3(0.085, 0.09, 0.10), charcoal = vec3(0.19, 0.20, 0.22), grey = vec3(0.46, 0.48, 0.51), white = vec3(0.86, 0.87, 0.88);
     vec2 p = vRest.xz;
-    float px = fwidth(vRest.x) + fwidth(vRest.y) + fwidth(vRest.z) + 1e-5;
-    // woven fabric
-    vec2 weave = p * 380.0;
-    vec3 col = red * (0.96 + 0.05 * sin(weave.x * 6.283) * sin(weave.y * 6.283)) * (0.97 + 0.05 * hash(floor(p * 700.0)));
-    // white side panels with stitching
-    float sidePanel = smoothstep(0.62, 0.66, vSide);
-    col = mix(col, white, sidePanel);
-    float dash = step(0.45, fract((vRest.z + vRest.x) * 260.0));
-    col = mix(col, white, (1.0 - smoothstep(0.012, 0.02, abs(vSide - 0.54))) * dash * (1.0 - sidePanel));
-    col = mix(col, inkc, 1.0 - smoothstep(0.012, 0.012 + px * 120.0, abs(vSide - 0.64)));
-    // back of hand: padded knuckle guards
-    float back = smoothstep(0.35, 0.5, vDorsal);
-    float pad = 1e3, pad2 = 1e3;
+    float px = length(fwidth(vRest)) * 0.7 + 1e-6;
+    float fine = clamp(1.0 - px * 900.0, 0.0, 1.0);          // fade tiny detail when far so it doesn't sparkle
+    float back = smoothstep(0.25, 0.45, vDorsal), palm = smoothstep(0.18, 0.28, -vDorsal);
+
+    // base: knit fabric
+    float knit = sin(p.x * 2600.0) * sin(p.y * 2600.0) * fine;
+    vec3 col = charcoal * (1.0 + 0.12 * knit + 0.08 * (hash(floor(p * 1400.0)) - 0.5) * fine);
+    float height = 0.00012 * knit, gloss = 0.08, power = 12.0;
+
+    // finger sides: white stretch panels
+    float sides = smoothstep(0.60, 0.66, vSide) * (1.0 - palm);
+    col = mix(col, white * (1.0 + 0.08 * knit), sides);
+
+    // where the finger bones are
+    float knuckle = 1e3, pad1 = 1e3, pad2 = 1e3, tips = 1e3;
     for (int f = 0; f < 4; f++) {
       int s = 5 + f * 5;
       vec2 a = J[s + 1].xz, b = J[s + 2].xz, c = J[s + 3].xz;
-      pad = min(pad, seg(p, mix(a, b, 0.02), mix(a, b, 0.55)) - 0.0062);
-      pad2 = min(pad2, seg(p, mix(b, c, 0.15), mix(b, c, 0.75)) - 0.0045);
+      knuckle = min(knuckle, seg(p, mix(a, J[s].xz, 0.10), mix(a, b, 0.10)) - 0.0078);
+      pad1 = min(pad1, seg(p, mix(a, b, 0.42), mix(a, b, 0.82)) - 0.0056);
+      pad2 = min(pad2, seg(p, mix(b, c, 0.28), mix(b, c, 0.82)) - 0.0048);
+      tips = min(tips, length(vRest - J[s + 4]) - 0.015);
     }
-    float d = min(pad, pad2);
-    vec3 padCol = pad < pad2 ? white : yellow;
-    padCol *= 0.82 + 0.18 * smoothstep(0.0, 0.004, -d);                       // puffy edge
-    padCol = mix(padCol, inkc, step(0.8, fract(vRest.z * 420.0)) * step(-0.0022, d) * 0.0);
-    col = mix(col, padCol, back * (1.0 - smoothstep(-px, px, d)));
-    col = mix(col, inkc, back * (1.0 - smoothstep(0.0009, 0.0009 + px, abs(d))));
-    // grippy palm with tacky dots
-    float palm = smoothstep(0.22, 0.3, -vDorsal);
-    vec2 g = p * 260.0; g.x += 0.5 * mod(floor(g.y), 2.0);
-    float dot_ = 1.0 - smoothstep(0.24, 0.34, length(fract(g) - 0.5));
-    col = mix(col, mix(dark, vec3(0.34, 0.32, 0.44), dot_), palm);
-    col = mix(col, inkc, 1.0 - smoothstep(0.02, 0.02 + px * 150.0, abs(vDorsal + 0.26)));
-    // comic shading with pencil hatching
+    tips = min(tips, length(vRest - J[4]) - 0.018);
+    vec2 wrist = J[0].xz, mid = J[11].xz, heart = mix(wrist, mid, 0.48);
+
+    // back of hand: air mesh panel
+    float panel = seg(p, mix(wrist, mid, 0.22), mix(wrist, mid, 0.66)) - 0.027;
+    float mesh = back * fill(panel, px);
+    float hole = smoothstep(0.24, 0.34, hex(p * 460.0)) ;
+    col = mix(col, mix(vec3(0.02), charcoal * 1.25, mix(0.6, hole, fine)), mesh);
+    height += mesh * 0.00035 * hole * fine;
+    col = mix(col, grey, back * line(panel, 0.0006, px));
+    // layered chevrons across the back
+    float v = (p.y - heart.y) - abs(p.x - heart.x) * 0.75;
+    for (int k = 0; k < 2; k++) {
+      float band = max(abs(v - float(k) * 0.012 + 0.004) - 0.0034, abs(p.x - heart.x) - 0.024);
+      float m = back * fill(band, px);
+      col = mix(col, k == 0 ? white : grey, m);
+      col = mix(col, black, back * line(band, 0.0005, px));
+      height += 0.0009 * back * smoothstep(0.0012, -0.0012, band);
+      gloss = mix(gloss, 0.3, m);
+    }
+    // moulded rubber guards over knuckles and fingers
+    float guards = min(min(knuckle, pad1), pad2);
+    float g = back * fill(guards, px);
+    vec3 rubber = guards == knuckle ? white : grey;
+    float rib = smoothstep(0.55, 0.75, abs(sin(vRest.z * 1150.0))) * fine;
+    col = mix(col, rubber * (1.0 - 0.28 * rib), g);
+    col = mix(col, black, back * line(guards, 0.0008, px));
+    height += back * (0.0022 * smoothstep(0.0006, -0.003, guards) - 0.0004 * rib * fill(guards + 0.002, px));
+    gloss = mix(gloss, 0.45, g); power = mix(power, 40.0, g);
+
+    // palm and fingertips: tacky silicone grip
+    float gripArea = max(palm, fill(tips, px));
+    float cell = hex(p * 330.0);
+    float nub = smoothstep(0.42, 0.30, cell);
+    vec3 grip = mix(black, charcoal * 1.15, mix(0.4, nub, fine));
+    float deco = (p.y - heart.y) + abs(p.x - heart.x) * 0.8;                     // palm print
+    float print_ = max(abs(mod(deco, 0.014) - 0.007) - 0.0026, max(abs(deco + 0.006) - 0.02, abs(p.x - heart.x) - 0.03));
+    grip = mix(grip, mix(grey * 0.75, white * 0.9, nub), palm * fill(print_, px));
+    col = mix(col, grip, gripArea);
+    height = mix(height, 0.0004 * nub * fine, gripArea);
+    gloss = mix(gloss, 0.35, gripArea); power = mix(power, 22.0, gripArea);
+
+    // stitched seams
+    float dash = step(0.4, fract((vRest.z + vRest.x * 0.6) * 300.0));
+    float seam = line(vDorsal + 0.23, 0.012, px * 110.0);
+    col = mix(col, black, seam);
+    col = mix(col, grey, line(vDorsal + 0.17, 0.008, px * 110.0) * dash * fine);
+    col = mix(col, black, (1.0 - palm) * line(vSide - 0.63, 0.012, px * 100.0));
+    col = mix(col, grey, (1.0 - palm) * line(vSide - 0.56, 0.007, px * 100.0) * dash * fine);
+    height -= 0.0005 * seam;
+
+    // lighting, with the raised parts catching it
     vec3 n = normalize(vNormalW);
-    float light = dot(n, normalize(vec3(0.35, 0.8, 0.45)));
-    float shade = light > 0.45 ? 1.08 : light > -0.05 ? 0.9 : 0.68;
-    float hatch = step(0.62, fract((vRest.x + vRest.y - vRest.z) * 330.0));
-    shade *= 1.0 - hatch * (1.0 - smoothstep(-0.05, 0.2, light)) * 0.35;
-    col *= shade;
-    col += white * 0.25 * smoothstep(0.955, 0.965, light);                    // shine
+    vec3 sx = dFdx(vPosW), sy = dFdy(vPosW);
+    vec3 r1 = cross(sy, n), r2 = cross(n, sx);
+    float det = dot(sx, r1);
+    vec3 slope = sign(det) * (dFdx(height) * r1 + dFdy(height) * r2);
+    n = normalize(abs(det) * n - slope);
+    vec3 L = normalize(vec3(0.35, 0.8, 0.45)), E = normalize(cameraPosition - vPosW);
+    float light = dot(n, L);
+    col *= 0.62 + 0.55 * max(light, 0.0) + 0.14 * n.y;
+    col += gloss * pow(max(dot(n, normalize(L + E)), 0.0), power);
+    col += 0.10 * pow(1.0 - clamp(dot(n, E), 0.0, 1.0), 3.0);                  // soft edge sheen
     gl_FragColor = vec4(col, 1.0);
   }`;
 
@@ -265,15 +319,15 @@ function cuffTexture() {
   g.strokeStyle = '#2c2838'; g.lineWidth = 6;                     // elastic ribbing
   for (let x = 0; x < 1024; x += 18) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, 256); g.stroke(); }
   g.fillStyle = '#f7f5ec'; g.fillRect(0, 176, 1024, 26);
-  g.fillStyle = '#ed1c24'; g.fillRect(0, 208, 1024, 30);
+  g.fillStyle = '#85898f'; g.fillRect(0, 208, 1024, 30);
   for (const x of [512]) {                                         // strap patch on the back of the wrist
     g.save(); g.translate(x, 93); g.rotate(Math.PI); g.translate(-x, -93);
-    g.fillStyle = '#ed1c24'; g.strokeStyle = '#000'; g.lineWidth = 9;
+    g.fillStyle = '#2b2d31'; g.strokeStyle = '#000'; g.lineWidth = 9;
     g.beginPath(); g.roundRect(x - 190, 34, 380, 118, 40); g.fill(); g.stroke();
     g.setLineDash([16, 12]); g.strokeStyle = '#fff'; g.lineWidth = 5;
     g.beginPath(); g.roundRect(x - 172, 52, 344, 82, 26); g.stroke(); g.setLineDash([]);
     g.font = 'italic 900 70px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.strokeStyle = '#000'; g.lineWidth = 14; g.strokeText('GRIP', x, 96); g.fillStyle = '#ffcc14'; g.fillText('GRIP', x, 96); g.restore();
+    g.strokeStyle = '#000'; g.lineWidth = 14; g.strokeText('GRIP', x, 96); g.fillStyle = '#e4e6e8'; g.fillText('GRIP', x, 96); g.restore();
   }
   const t = new THREE.CanvasTexture(c); t.anisotropy = 8; t.colorSpace = THREE.SRGBColorSpace; return t;
 }
@@ -321,7 +375,7 @@ async function makeGlove(b64, handed) {
   cuff.add(new THREE.Mesh(tube, new THREE.MeshBasicMaterial({ map: cuffTexture(), side: THREE.DoubleSide })));
   const hull = new THREE.CylinderGeometry(0.0312, 0.0332, 0.058, 40, 1, true); hull.rotateX(Math.PI / 2);
   cuff.add(new THREE.Mesh(hull, inkMat));
-  for (const [z, r, c] of [[0.028, 0.0305, 0xffcc14], [-0.028, 0.0285, 0xf7f5ec]]) {
+  for (const [z, r, c] of [[-0.028, 0.0285, 0xd9dbdd]]) {
     const ring = new THREE.Mesh(new THREE.TorusGeometry(r, 0.004, 12, 40), new THREE.MeshBasicMaterial({ color: c }));
     const edge = new THREE.Mesh(new THREE.TorusGeometry(r, 0.0056, 12, 40), inkMat);
     ring.position.z = edge.position.z = z; cuff.add(ring, edge);
@@ -381,35 +435,32 @@ hands.left.handed = 'left'; hands.right.handed = 'right';
 
 // ---------- running ----------
 // Make a fist and swing it like a sprinter. One arm is enough, open hands never move you.
+// It only looks at the last split second, so it starts and stops right away.
 function makeRunner() {
-  const arm = () => ({ dir: 0, peak: 0, from: 0, t: 0, strokes: 0, power: 0 });
+  const arm = () => ({ value: null, steps: [] });
   const arms = { left: arm(), right: arm() };
-  let speed = 0;
+  let speed = 0, now = 0;
   return function (dt, left, right) {      // swing position of each fist, or null when not a tracked fist
-    let power = 0;
+    now += dt;
+    let target = 0;
     for (const [name, v] of [['left', left], ['right', right]]) {
       const a = arms[name];
       if (v === null) { Object.assign(a, arm()); continue; }
-      if (!a.dir) { a.dir = 1; a.peak = a.from = v; continue; }
-      a.t += dt;
-      if ((v - a.peak) * a.dir > 0) a.peak = v;
-      else if ((a.peak - v) * a.dir > 0.05) {            // the swing turned around
-        const size = Math.abs(a.peak - a.from);
-        if (size > 0.13 && a.t > 0.12 && a.t < 0.65) { a.strokes++; a.power = size / a.t; }
-        else a.strokes = 0;
-        a.from = a.peak; a.peak = v; a.dir = -a.dir; a.t = 0;
-      }
-      if (a.t > 0.55) a.strokes = 0;                     // stopped swinging
-      if (a.strokes >= 2) power = Math.max(power, a.power);
+      if (a.value === null) { a.value = v; continue; }
+      const next = a.value + (v - a.value) * Math.min(1, dt / 0.03);   // smooth out tracking shake
+      a.steps.push([now, Math.abs(next - a.value)]); a.value = next;
+      while (a.steps.length && now - a.steps[0][0] > 0.35) a.steps.shift();
+      let recent = 0, all = 0;
+      for (const [t, d] of a.steps) { all += d; if (now - t < 0.22) recent += d; }
+      if (recent > 0.045) target = Math.max(target, Math.min(6, 1.5 + (all / 0.35) * 3));
     }
-    const target = power ? Math.min(6, 1.2 + power * 3) : 0;
-    speed += (target - speed) * Math.min(1, dt * (target > speed ? 5 : 10));
-    return speed < 0.05 ? 0 : speed;
+    speed += (target - speed) * Math.min(1, dt * (target === 0 ? 22 : target > speed ? 9 : 4));
+    return speed < 0.15 ? 0 : speed;
   };
 }
 const STEADY = 8;                              // good frames needed before a hand reappears
 const runner = makeRunner(), fwdDir = new THREE.Vector3(), headAt = new THREE.Vector3();
-let lastTime = 0;
+let lastTime = 0, stride = 0, bobAmount = 0, lastSway = 0;
 function move(dt) {
   const swing = { left: null, right: null };
   let stickX = 0, stickY = 0;
@@ -429,6 +480,13 @@ function move(dt) {
     }
   }
   const speed = runner(dt, swing.left, swing.right);
+  // running wobble: a bounce on every step and a little side to side
+  stride += dt * (speed > 0 ? 6 + speed * 1.9 : 0);
+  bobAmount += (Math.min(1, speed / 4) - bobAmount) * Math.min(1, dt * 10);
+  rig.position.y = Math.abs(Math.sin(stride)) * 0.05 * bobAmount;
+  const sway = Math.sin(stride) * 0.022 * bobAmount;
+  rig.position.x += -fwdDir.z * (sway - lastSway); rig.position.z += fwdDir.x * (sway - lastSway);
+  lastSway = sway;
   let dx = fwdDir.x * speed, dz = fwdDir.z * speed;         // run where you look
   if (Math.hypot(stickX, stickY) > 0.15) {                   // controllers: left thumbstick
     dx = (-fwdDir.z * stickX - fwdDir.x * stickY) * 4;
@@ -452,7 +510,7 @@ function move(dt) {
 // ---------- physics ----------
 const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.81, 0), allowSleep: true });
 world.defaultContactMaterial.friction = 0.6;
-world.defaultContactMaterial.restitution = 0.25;
+world.defaultContactMaterial.restitution = 0.15;
 const ground = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
 ground.quaternion.setFromEuler(-Math.PI / 2, 0, 0); world.addBody(ground);
 
@@ -478,13 +536,16 @@ for (const { a, b, r } of solids) {
 
 // pylons you can bump, pick up and throw
 const pylons = [];
-const spots = [[-0.7, -1.1], [0.7, -1.1]];              // two practice pylons right by you
+const spots = [];
 for (const s of [-1, 1]) for (const x of [-HALF_W, HALF_W]) for (const line of [GOAL, END]) spots.push([x, START + s * line]);
 for (const [x, z] of spots) {
   const mesh = solid(new THREE.BoxGeometry(0.11, 0.46, 0.11), orange, new THREE.BoxGeometry(0.135, 0.485, 0.135), scene);
-  const body = new CANNON.Body({ mass: 0.4, shape: new CANNON.Box(new CANNON.Vec3(0.055, 0.23, 0.055)),
+  const body = new CANNON.Body({ mass: 0.8, shape: new CANNON.Box(new CANNON.Vec3(0.055, 0.23, 0.055)),
     linearDamping: 0.05, angularDamping: 0.2, sleepSpeedLimit: 0.15, sleepTimeLimit: 0.5 });
   const home = new CANNON.Vec3(x, 0.231, z);
+  for (const [y, h] of [[-0.205, 0.05], [0.15, 0.035]]) {
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.114, h, 0.114), mat(0xf7f5ec)); band.position.y = y; mesh.add(band);
+  }
   body.position.copy(home); world.addBody(body); body.sleep();
   mesh.position.copy(body.position);
   pylons.push({ mesh, body, home, holder: null });
@@ -498,7 +559,7 @@ function kinematic(r) {
 }
 for (const h of Object.values(hands))
   Object.assign(h, { balls: TOUCH.map(() => kinematic(TOUCH_R)), shown: null, held: null, gripping: false, fist: false,
-    offset: new THREE.Vector3(), history: [] });
+    offset: new THREE.Vector3(), history: [], closedFor: 0, lostFor: 0 });
 const feet = kinematic(0.25);                       // so you can kick pylons over
 
 // pushes point p out of the ground and goal posts, returns how far it moved
@@ -540,8 +601,8 @@ function readGesture(h, pressed) {                  // pressed: controller grip 
   if (pressed === null) {
     const reach = (p(9).distanceTo(p(0)) + p(14).distanceTo(p(0)) + p(19).distanceTo(p(0)) + p(24).distanceTo(p(0))) / 4;
     const curl = reach / p(11).distanceTo(p(0)), pinch = p(4).distanceTo(p(9));
-    h.fist = curl < (h.fist ? 1.45 : 1.3);
-    return h.fist || pinch < (h.gripping ? 0.045 : 0.025);
+    h.fist = curl < (h.fist ? 1.45 : 1.3);                 // strict, used for running
+    return curl < (h.gripping ? 1.65 : 1.45) || pinch < (h.gripping ? 0.05 : 0.03);   // forgiving, used for grabbing
   }
   h.fist = false;
   return pressed;
@@ -549,22 +610,28 @@ function readGesture(h, pressed) {                  // pressed: controller grip 
 function grabAndThrow(h, gripping, now) {
   palmAt.lerpVectors(h.bones[0].position, h.bones[11].position, 0.7);
   const wristQ = h.bones[0].quaternion;
-  h.history.push({ t: now, p: palmAt.clone() });
+  h.history.push({ t: now, p: palmAt.clone(), q: wristQ.clone() });
   while (h.history.length > 2 && now - h.history[0].t > 0.1) h.history.shift();
 
-  if (gripping && !h.gripping && !h.held) {        // just closed your hand: grab the closest pylon in reach
-    let best = null, bestD = 0.16;
+  h.closedFor = gripping ? h.closedFor + (now - (h.lastNow ?? now)) : 0;
+  h.lastNow = now;
+  if (gripping && h.closedFor < 0.3 && !h.held) {   // closing your hand grabs, even a moment before you touch it
+    let best = null, bestD = 0.26;
     for (const py of pylons) {
       pq.copy(py.body.quaternion); rel.copy(palmAt).sub(py.body.position).applyQuaternion(inv.copy(pq).invert());
-      rel.y -= Math.max(-0.23, Math.min(0.23, rel.y));
+      const along = Math.max(-0.2, Math.min(0.2, rel.y));
+      rel.y -= along;
       const d = rel.length();
-      if (d < bestD) { best = py; bestD = d; }
+      if (d < bestD) { best = py; bestD = d; h.along = along; }
     }
     if (best) {
       if (best.holder) best.holder.held = null;
       best.holder = h; h.held = best;
       inv.copy(wristQ).invert();
-      best.gripPos = new THREE.Vector3().copy(best.body.position).sub(h.bones[0].position).applyQuaternion(inv);
+      // seat it in your palm, held at the spot you grabbed, instead of floating nearby
+      const palmSide = new THREE.Vector3(0, -0.07, 0).applyQuaternion(wristQ);
+      const axis = new THREE.Vector3(0, 1, 0).applyQuaternion(pq.copy(best.body.quaternion));
+      best.gripPos = palmAt.clone().add(palmSide.multiplyScalar(1)).addScaledVector(axis, -h.along).sub(h.bones[0].position).applyQuaternion(inv);
       best.gripRot = inv.clone().multiply(pq.copy(best.body.quaternion));
       best.body.type = CANNON.Body.KINEMATIC; best.body.collisionResponse = false; best.body.wakeUp();
     }
@@ -587,7 +654,11 @@ function release(h) {
   if (dt > 0) {                                     // throw with the speed your hand had
     const v = new THREE.Vector3().subVectors(b.p, a.p).divideScalar(dt).multiplyScalar(1.25).clampLength(0, 25);
     py.body.velocity.set(v.x, v.y, v.z);
-    py.body.angularVelocity.set(v.z * 1.5, 0, -v.x * 1.5);
+    // spin it the way your wrist was turning
+    const turnQ = b.q.clone().multiply(a.q.clone().invert());
+    if (turnQ.w < 0) turnQ.set(-turnQ.x, -turnQ.y, -turnQ.z, -turnQ.w);
+    const w = new THREE.Vector3(turnQ.x, turnQ.y, turnQ.z).multiplyScalar(2 / dt).clampLength(0, 20);
+    py.body.angularVelocity.set(w.x, w.y, w.z);
   }
 }
 function moveBall(b, p, dt) {
@@ -599,8 +670,12 @@ const away = new THREE.Vector3(0, -50, 0);
 function stepPhysics(dt) {
   for (const h of Object.values(hands)) {
     const on = h.group.visible;
-    if (!on) { release(h); h.shown = null; h.gripping = true; h.history.length = 0; }
-    h.balls.forEach((b, k) => moveBall(b, on && !h.held ? h.bones[TOUCH[k]].position : away, dt));
+    h.lostFor = on ? 0 : h.lostFor + dt;
+    if (h.lostFor > 0.3) { release(h); h.shown = null; h.gripping = false; h.history.length = 0; }
+    h.balls.forEach((b, k) => {
+      moveBall(b, on && !h.held ? h.bones[TOUCH[k]].position : away, dt);
+      b.collisionResponse = b.velocity.length() > 0.9;       // swats hit, gentle reaches don't
+    });
   }
   camera.getWorldPosition(headAt);
   moveBall(feet, rel.set(headAt.x, 0.25, headAt.z), dt);
