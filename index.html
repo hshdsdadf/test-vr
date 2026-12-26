@@ -21,7 +21,6 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as CANNON from 'cannon-es';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 const info = document.getElementById('info');
 const scene = new THREE.Scene();
@@ -979,7 +978,7 @@ function throwControl(now) {
 const HANDTHROW = { easy: 2.2, hardest: 8.5 };          // shorter motion than a full windup, so less hand speed needed
 function handThrow(h, now) {
   const { body, mesh } = h.ball;
-  let ahead, gap = 0;
+  let ahead, gap = 0, across = 0;
   if (h.group.visible) {
     palmOf(h, palmNow);
     const at = palmNow.clone().sub(rig.position), last = h.swing[h.swing.length - 1];
@@ -1004,6 +1003,7 @@ function handThrow(h, now) {
     h.swing.push({ t: now, p: at });
     while (now - h.swing[0].t > 0.4) h.swing.shift();
     ahead = local.subVectors(palmNow, headAt).dot(headFwd);
+    across = acrossBody(palmNow);
   } else {
     body.position.copy(seat.copy(headAt).add(offsetFromHead));
     ahead = offsetFromHead.dot(headFwd);
@@ -1023,7 +1023,7 @@ function handThrow(h, now) {
     const v = handVelocity(h, now, 0.07);
     if (v && now - h.found > 0.07) {                  // let tracking settle after it finds your hand again
       const speed = v.length(), forward = v.dot(headFwd);
-      if (!h.throwing && ready && speed > 2 && forward > 0.55 * speed && v.y > -0.75 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
+      if (!h.throwing && ready && across > -0.1 && speed > 2 && forward > 0.55 * speed && v.y > -0.75 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
       const th = h.throwing;
       if (th) {
         addMoment(th, v);
@@ -1031,7 +1031,7 @@ function handThrow(h, now) {
         const arm = armReach(h, now, palmNow);           // hold on until your arm is all the way out
         th.ahead = ahead; th.gained = gained;
         if ((arm.out && ahead > IN_FRONT) || speed < th.peak * 0.3 || now - th.start > 0.7) {
-          if (gained > 0.3 && ahead > IN_FRONT && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
+          if (gained > 0.3 && ahead > IN_FRONT && across > -0.25 && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
           else { h.throwing = null; h.cockedAt = -9; }  // stopped short: a pump fake, you keep it
         }
       }
@@ -1076,6 +1076,29 @@ function syncBalls() {
 }
 
 // ---------- update hands ----------
+// Out of the cameras' view, the headset sometimes invents a hand somewhere else (often your
+// other hand read as this one). Those are hidden, and never get to move or throw the ball.
+const trustFwd = new THREE.Vector3(), trustRight = new THREE.Vector3(), trustHead = new THREE.Vector3();
+const acrossBody = p => {                               // metres to the right of your face (negative = left)
+  camera.getWorldDirection(trustFwd); trustFwd.y = 0; trustFwd.normalize(); trustRight.set(-trustFwd.z, 0, trustFwd.x);
+  camera.getWorldPosition(trustHead); return trustHead.subVectors(p, trustHead).dot(trustRight);
+};
+function trustHand(model, other, side, wrist, now) {
+  const t = model.trust || (model.trust = { at: null, seen: -9, own: 0, doubt: -1 });
+  const at = wrist.clone().sub(rig.position), own = acrossBody(wrist) * side, gap = now - t.seen;
+  const moved = t.at ? at.distanceTo(t.at) : 0, o = other.trust;
+  const wrongSide = own < -0.4 || (t.at && gap > 0.1 && own < -0.05 && t.own > 0.05);   // came back on the far side
+  const isOther = t.at && o && o.at && now - o.seen < 0.3 && at.distanceTo(o.at) < 0.16 && moved > 0.3 && gap > 0.05;
+  const teleport = t.at && gap < 0.1 && moved > 0.45;
+  if (wrongSide || isOther || teleport) {
+    if (t.doubt < 0) t.doubt = now;
+    // an empty hand that stays put is probably real after all; the ball hand has to come back properly
+    if (model.ball || now - t.doubt < 0.8) return false;
+  }
+  t.doubt = -1; t.at = at; t.seen = now; t.own = own;
+  return true;
+}
+
 const wp = new THREE.Vector3(), wq = new THREE.Quaternion(), tilt = new THREE.Quaternion();
 function updateVRHands(now, dt) {
   hands.left.group.visible = hands.right.group.visible = false;
@@ -1091,6 +1114,8 @@ function updateVRHands(now, dt) {
       const jumped = j.wrist.position.distanceTo(input.lastWrist) > 0.35;
       input.lastWrist.copy(j.wrist.position);
       input.steady = jumped ? 0 : input.steady + 1;
+      j.wrist.getWorldPosition(wp);
+      if (!trustHand(model, side > 0 ? hands.left : hands.right, side, wp, now)) { input.steady = 0; continue; }
       if (input.steady < (model.ball ? 1 : STEADY)) continue;
       NAMES.forEach((n, i) => {
         if (!j[n]) return;
@@ -1142,12 +1167,24 @@ function updatePreview(t) {
 // Floats over your left forearm, on the same side as the back of your hand. Blank for now.
 const picker = new THREE.Group();
 {
-  const slab = (w, h, d, r, color, y) => { const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 4, r), mat(color)); m.position.y = y; picker.add(m); return m; };
-  const body = slab(0.1, 0.016, 0.14, 0.007, 0x26282d, 0);
-  const edge = new THREE.Mesh(body.geometry, ink); edge.scale.set(1.04, 1.18, 1.03); picker.add(edge);
-  slab(0.086, 0.005, 0.124, 0.002, 0x6d7178, 0.0075);                    // bezel
-  slab(0.078, 0.004, 0.116, 0.0018, 0xe4e6e8, 0.0092);                   // empty screen: plays go here later
-  for (const z of [-0.078, 0.078]) slab(0.06, 0.01, 0.012, 0.004, 0x45484f, -0.001);   // end clips
+  const ARM = 0.037;                                      // radius of the forearm it wraps
+  const curved = (w, h, l, corner, lift) => {             // a rounded rectangle bent around the arm
+    const g = new THREE.BoxGeometry(w, h, l, 32, 1, 32), p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      let x = p.getX(i), z = p.getZ(i);
+      const cx = THREE.MathUtils.clamp(x, corner - w / 2, w / 2 - corner), cz = THREE.MathUtils.clamp(z, corner - l / 2, l / 2 - corner);
+      const d = Math.hypot(x - cx, z - cz);
+      if (d > corner) { x = cx + (x - cx) * corner / d; z = cz + (z - cz) * corner / d; }
+      const radius = ARM + lift + h / 2 + p.getY(i), a = x / (ARM + lift);
+      p.setXYZ(i, Math.sin(a) * radius, Math.cos(a) * radius, z);
+    }
+    g.computeVertexNormals(); return g;
+  };
+  const layer = (w, h, l, corner, lift, material) => picker.add(new THREE.Mesh(curved(w, h, l, corner, lift), material));
+  layer(0.078, 0.005, 0.098, 0.012, 0, mat(0x26282d));
+  layer(0.081, 0.0074, 0.101, 0.013, -0.0012, ink);        // thin outline
+  layer(0.068, 0.001, 0.086, 0.008, 0.005, mat(0x6d7178)); // bezel
+  layer(0.062, 0.001, 0.08, 0.006, 0.006, mat(0xe4e6e8));  // empty screen: plays go here later
   scene.add(picker);
 }
 const pickerOffset = new THREE.Vector3();
@@ -1155,7 +1192,7 @@ function placePicker() {
   const h = hands.left, wrist = h.bones[0];
   picker.visible = h.group.visible;
   if (!picker.visible) return;
-  picker.position.copy(wrist.position).add(pickerOffset.set(0, 0.032, 0.145).applyQuaternion(wrist.quaternion));
+  picker.position.copy(wrist.position).add(pickerOffset.set(0, -0.004, 0.125).applyQuaternion(wrist.quaternion));
   picker.quaternion.copy(wrist.quaternion);
 }
 
