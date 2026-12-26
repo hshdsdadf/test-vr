@@ -876,7 +876,7 @@ function giveBall() {
   h.ball = makeBall(); h.ball.flying = false;
   h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
   h.ball.body.position.copy(h.bones[0].position);
-  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0;
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9;
 }
 
 // ---------- holding and throwing ----------
@@ -932,12 +932,6 @@ function throwControl(now) {
     }
     const cocked = now - h.cockedAt < 0.9;
 
-    // the headset missed the whole swing: work it out from where your hand reappeared
-    if (!h.throwing && last && cocked && hidden > 0.08 && hidden < 0.4 && ahead - h.back > 0.35) {
-      const v = at.clone().sub(last.p).divideScalar(hidden).multiplyScalar(1.4);
-      if (v.length() > THROW.easy && v.dot(headFwd) > 0) { const th = newThrow(now); addMoment(th, v); launch(h, th); return; }
-    }
-
     const v = handVelocity(h, now);
     if (v) {
       const speed = v.length();
@@ -977,7 +971,9 @@ function handThrow(h, now) {
     // a single wild jump is a tracking glitch, not your arm
     if (last && gap < 0.05 && at.distanceTo(last.p) / Math.max(now - last.t, 1 / 30) > 16 && ++h.glitches < 3) return;
     h.glitches = 0; h.seen = now;
-    if (gap > 0.08) h.swing.length = 0;               // don't measure speed across a blind spot
+    if (gap > 0.08) { h.swing.length = 0; h.found = now; h.throwing = null; }   // don't measure across a blind spot
+    // coming back from behind your head with the ball up: still ready
+    if (gap > 0.25 && palmNow.y - camera.position.y > -0.25 && local.subVectors(palmNow, headAt).dot(headFwd) < 0.3) { h.upFor = 0.2; h.cockedAt = now; h.back = local.dot(headFwd); }
 
     turnQ.copy(h.bones[0].quaternion);
     seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
@@ -1006,31 +1002,25 @@ function handThrow(h, now) {
     h.cockedAt = now;
   }
   const ready = h.upFor > 0.1 && now - h.cockedAt < 0.7;
-  mesh.material.emissive.setHex(ready && !h.throwing ? 0x2f7d32 : 0);     // green = ready to throw
 
   if (h.group.visible) {
-    // lost during the throw and found again out in front: still throw it
-    if (!h.throwing && ready && gap > 0.08 && gap < 0.7 && ahead - h.back > 0.25 && ahead > 0.2) {
-      const push = clamp((ahead - h.back) / Math.min(gap, 0.2) * 1.4, 2.5, 4);
-      const th = newThrow(now); addMoment(th, gaze.clone().multiplyScalar(push)); launch(h, th, HANDTHROW); return;
-    }
     const v = handVelocity(h, now, 0.07);
-    if (v) {
+    if (v && now - h.found > 0.07) {                  // let tracking settle after it finds your hand again
       const speed = v.length(), forward = v.dot(headFwd);
-      if (!h.throwing && ready && speed > 1.5 && forward > 0.45 * speed && v.y > -0.75 * speed) h.throwing = newThrow(now);
+      if (!h.throwing && ready && speed > 2 && forward > 0.45 * speed && v.y > -0.75 * speed) h.throwing = newThrow(now);
       const th = h.throwing;
       if (th) {
         addMoment(th, v);
         const gained = ahead - h.back;
         const let_go = (gained > 0.2 && ahead > 0.2 && speed < th.peak * 0.93) || (gained > 0.32 && ahead > 0.54);
         if (let_go || speed < th.peak * 0.5 || now - th.start > 0.5) {
-          if (gained > 0.15 && th.peak > 2) launch(h, th, HANDTHROW);
+          if (gained > 0.15 && th.peak > 2.3) launch(h, th, HANDTHROW);
           else { h.throwing = null; h.cockedAt = -9; }
         }
       }
     }
   } else if (h.throwing && now - h.seen > 0.1) {
-    if (h.throwing.peak > 2) return launch(h, h.throwing, HANDTHROW);
+    if (h.throwing.peak > 2.6) return launch(h, h.throwing, HANDTHROW);
     h.throwing = null;
   }
   if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
@@ -1052,11 +1042,13 @@ function launch(h, th, range = THROW) {
   const free = off > 0 ? 0.95 : 0.55;
   if (range === THROW) yaw += Math.sign(off) * Math.min(0.7, Math.max(0, Math.abs(off) - free) * 0.8);
 
-  // height: harder throws arc more, then your arm angle and your eyes nudge it
-  const armPitch = clamp(Math.atan2(move.y, Math.hypot(move.x, move.z)), -0.5, 0.6);
-  const pitch = clamp(0.14 + 0.42 * power + (range === THROW ? 0.25 : 0.1) * armPitch + 0.5 * Math.asin(clamp(look.y, -1, 1)), -0.05, 0.75);
+  // height: yours to choose. Look level and snap for a dot, look up (or swing upward) to lob it.
+  // A normal throw finishes slightly downward, so only a swing flatter or higher than that adds loft.
+  const eyes = Math.asin(clamp(look.y, -1, 1));
+  const armPitch = Math.atan2(move.y, Math.hypot(move.x, move.z));
+  const lift = clamp(armPitch + 0.15, 0, 0.6) * (range === THROW ? 0.9 : 0.7);
+  const pitch = clamp(0.07 + 0.12 * power + (eyes > 0 ? eyes * 1.2 : eyes * 0.6) + lift, -0.3, 0.82);
 
-  b.mesh.material.emissive.setHex(0);
   body.type = CANNON.Body.DYNAMIC; body.collisionResponse = true; body.wakeUp();
   body.velocity.set(Math.sin(yaw) * Math.cos(pitch) * speed, Math.sin(pitch) * speed, Math.cos(yaw) * Math.cos(pitch) * speed);
   b.flying = true; b.age = 0; b.spin = 0;
