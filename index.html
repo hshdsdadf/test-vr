@@ -786,6 +786,64 @@ const ballShape = new THREE.LatheGeometry([...Array(33).keys()].map(i => {
   return new THREE.Vector2(FAT * Math.pow(Math.max(0, 1 - t * t), 0.8), t * HALF);
 }), 40);
 
+// ---------- the grip ----------
+// Where the ball sits in your right hand (measured from the wrist): under the palm, a bit
+// toward the fingers, long axis angled across the hand, laces up under your fingers.
+const GRIP = { center: new THREE.Vector3(0.012, -0.095, -0.088), axis: new THREE.Vector3(0.6, 0, -0.8).normalize(), quat: new THREE.Quaternion() };
+{
+  const lace = new THREE.Vector3(Math.sin(2.44), 0, Math.cos(2.44));     // where the laces are on the ball
+  const want = new THREE.Vector3(0.15, 1, 0); want.addScaledVector(GRIP.axis, -want.dot(GRIP.axis)).normalize();
+  GRIP.quat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), GRIP.axis);
+  lace.applyQuaternion(GRIP.quat);
+  const turnBy = Math.atan2(new THREE.Vector3().crossVectors(lace, want).dot(GRIP.axis), lace.dot(want));
+  GRIP.quat.premultiply(new THREE.Quaternion().setFromAxisAngle(GRIP.axis, turnBy));
+}
+function clearance(p, thick) {                        // gap between a finger joint and the leather (negative = inside)
+  const rel = p.clone().sub(GRIP.center), along = rel.dot(GRIP.axis), t = along / HALF;
+  if (Math.abs(t) >= 1) return rel.addScaledVector(GRIP.axis, -Math.sign(t) * HALF).length() - thick;
+  return rel.addScaledVector(GRIP.axis, -along).length() - FAT * Math.pow(1 - t * t, 0.8) - thick;
+}
+function solveGrip(glove) {                           // curl each finger joint until it rests on the ball
+  const { J } = glove, pose = [{ p: J[0].clone(), q: new THREE.Quaternion() }];
+  [[1, 4], [5, 5], [10, 5], [15, 5], [20, 5]].forEach(([start, count], f) => {
+    const here = J[start].clone(), total = new THREE.Quaternion();
+    for (let k = 0; k < count; k++) {
+      const i = start + k;
+      if (k < count - 1 && (k > 0 || f === 0)) {
+        const seg = J[i + 1].clone().sub(J[i]), dir = seg.clone().applyQuaternion(total);
+        let axis = new THREE.Vector3(-1, 0, 0), lowest = -0.5, highest = f === 0 ? 0.8 : 1.5;
+        if (f === 0) {                                // the thumb comes in from the side, toward the ball
+          const toBall = GRIP.center.clone().addScaledVector(GRIP.axis, clamp(here.clone().sub(GRIP.center).dot(GRIP.axis), -0.08, 0.08)).sub(here);
+          axis = dir.clone().cross(toBall).normalize(); if (k === 0) highest = 0.45;
+        }
+        const swing = new THREE.Quaternion();
+        const gapAt = a => {
+          swing.setFromAxisAngle(axis, a);
+          const d = seg.clone().applyQuaternion(total).applyQuaternion(swing), thick = 0.0125 - 0.0012 * k;
+          return Math.min(clearance(here.clone().addScaledVector(d, 0.55), thick), clearance(here.clone().add(d), thick));
+        };
+        let angle = lowest;
+        if (gapAt(angle) < 0) { while (angle > -1.2 && gapAt(angle) < 0) angle -= 0.02; }
+        else while (angle < highest && gapAt(angle + 0.02) >= 0) angle += 0.02;
+        swing.setFromAxisAngle(axis, angle); total.premultiply(swing);
+      }
+      pose[i] = { p: here.clone(), q: total.clone() };
+      if (k < count - 1) here.add(J[i + 1].clone().sub(J[i]).applyQuaternion(total));
+    }
+  });
+  return pose;
+}
+const gripQ = new THREE.Quaternion(), wristQ = new THREE.Quaternion(), wristP = new THREE.Vector3();
+function wrapGrip(glove) {
+  const { bones, restQ } = glove, pose = glove.grip || (glove.grip = solveGrip(glove));
+  wristP.copy(bones[0].position); wristQ.copy(bones[0].quaternion);
+  const invWrist = restQ[0].clone().invert();
+  pose.forEach((j, i) => {
+    bones[i].position.copy(j.p).applyQuaternion(wristQ).add(wristP);
+    bones[i].quaternion.copy(wristQ).multiply(j.q).multiply(gripQ.copy(invWrist).multiply(restQ[i]));
+  });
+}
+
 // ---------- flight ----------
 const DRAG = 0.0042;                                   // air drag on a tight spiral
 const MAX_RANGE = 69 * YD;
@@ -877,7 +935,7 @@ function giveBall() {
   h.ball = makeBall(); h.ball.flying = false;
   h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
   h.ball.body.position.copy(h.bones[0].position);
-  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9; h.reaches = [];
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9; h.reaches = []; h.tookBack = -9; h.back_in = null;
 }
 
 // ---------- holding and throwing ----------
@@ -885,7 +943,6 @@ function giveBall() {
 const THROW = { easy: 2, hardest: 11 };              // hand speed (m/s) for the softest and the longest throw
 const headFwd = new THREE.Vector3(), gaze = new THREE.Vector3(), palmNow = new THREE.Vector3(), local = new THREE.Vector3();
 const seat = new THREE.Vector3(), offsetFromHead = new THREE.Vector3(), turnQ = new THREE.Quaternion();
-const layBall = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0.3, 0, 'YXZ'));  // nose forward in your grip
 const clamp = THREE.MathUtils.clamp;
 function handVelocity(h, now, span = 0.055) {           // best-fit speed over the last few frames
   let pts = h.swing.filter(s => now - s.t < span);
@@ -928,9 +985,9 @@ function throwControl(now) {
   if (h.group.visible) {      // controllers
     palmOf(h, palmNow);
     turnQ.copy(h.bones[0].quaternion);
-    seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
+    seat.copy(GRIP.center).applyQuaternion(turnQ).add(h.bones[0].position);
     body.position.copy(seat);
-    turnQ.multiply(layBall); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w);
+    turnQ.multiply(GRIP.quat); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w);
     offsetFromHead.subVectors(seat, headAt);
     const at = palmNow.clone().sub(rig.position), last = h.swing[h.swing.length - 1];   // measured in your own space
     const hidden = now - h.seen; h.seen = now;
@@ -974,14 +1031,38 @@ function throwControl(now) {
   }
   if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
 }
+// It only counts if the hand then drives out to full reach at throwing speed, so easing the
+// ball back down to your chest never does.
+function windupThrow(h, now, at, ahead, across) {
+  const w = h.back_in, since = now - w.t;
+  if (since > 0.4) { h.back_in = null; return false; }
+  shoulder.set(headAt.x - headFwd.z * 0.17, headAt.y - 0.22, headAt.z + headFwd.x * 0.17);
+  const reach = palmNow.distanceTo(shoulder);
+  w.seen.push({ t: now, d: reach });
+  if (since >= 0.05) w.best = Math.max(w.best || 0, at.distanceTo(w.from) / since);   // how fast it has been coming
+  if (since < 0.066 || ahead < IN_FRONT || reach < OUT || across < -0.35) return false;
+  const travel = ahead - w.ahead, moved = at.distanceTo(w.from);
+  const grew = reach - w.seen.find(s => now - s.t <= 0.08).d;
+  let speed = 0;
+  if (w.ahead < 0.36) {                                  // picked up early: watch it come through
+    if (travel > 0.2 && w.best > 1.6 && (grew < 0.015 || since > 0.2)) speed = clamp(w.best * 1.5, 4, 9);
+  } else if (since >= 0.1 && travel > -0.03 && moved > 0.12 && moved / since > 1.2) {
+    speed = clamp(moved / since * 1.7, 4.5, 8);        // picked up late, already in the follow-through
+  }
+  if (!speed) return false;
+  h.back_in = null;
+  const th = newThrow(now); addMoment(th, gaze.clone().multiplyScalar(speed)); launch(h, th, HANDTHROW);
+  return true;
+}
+
 // bare hands: the cameras can't see behind your head, so the whole throw happens where they can
 const HANDTHROW = { easy: 2.2, hardest: 8.5 };          // shorter motion than a full windup, so less hand speed needed
 function handThrow(h, now) {
   const { body, mesh } = h.ball;
-  let ahead, gap = 0, across = 0;
+  let ahead, gap = 0, across = 0, at = null;
   if (h.group.visible) {
     palmOf(h, palmNow);
-    const at = palmNow.clone().sub(rig.position), last = h.swing[h.swing.length - 1];
+    at = palmNow.clone().sub(rig.position); const last = h.swing[h.swing.length - 1];
     gap = now - h.seen;
     // a single wild jump is a tracking glitch, not your arm
     if (last && gap < 0.05 && at.distanceTo(last.p) / Math.max(now - last.t, 1 / 30) > 16 && ++h.glitches < 3) return;
@@ -991,14 +1072,9 @@ function handThrow(h, now) {
     if (gap > 0.25 && palmNow.y - camera.position.y > -0.25 && local.subVectors(palmNow, headAt).dot(headFwd) < 0.3) { h.upFor = 0.2; h.cockedAt = now; h.back = local.dot(headFwd); }
 
     turnQ.copy(h.bones[0].quaternion);
-    seat.set(0, -0.085, -0.015).applyQuaternion(turnQ).add(palmNow);
-    turnQ.multiply(layBall);
-    const smooth = !h.throwing && body.position.distanceTo(seat) < 0.2;   // steady in your hand
-    if (smooth) {
-      body.position.set(THREE.MathUtils.lerp(body.position.x, seat.x, 0.5), THREE.MathUtils.lerp(body.position.y, seat.y, 0.5), THREE.MathUtils.lerp(body.position.z, seat.z, 0.5));
-      aim.set(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w).slerp(turnQ, 0.3);
-      body.quaternion.set(aim.x, aim.y, aim.z, aim.w);
-    } else { body.position.copy(seat); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w); }
+    seat.copy(GRIP.center).applyQuaternion(turnQ).add(h.bones[0].position);
+    turnQ.multiply(GRIP.quat);
+    body.position.copy(seat); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w);   // exactly in your grip
     offsetFromHead.subVectors(seat, headAt);
     h.swing.push({ t: now, p: at });
     while (now - h.swing[0].t > 0.4) h.swing.shift();
@@ -1007,6 +1083,7 @@ function handThrow(h, now) {
   } else {
     body.position.copy(seat.copy(headAt).add(offsetFromHead));
     ahead = offsetFromHead.dot(headFwd);
+    if (ahead < 0.32 && offsetFromHead.y > -0.45) h.tookBack = now;         // out of sight, up and back
   }
 
   // ready: ball held up beside your face (or you took it back out of sight from up there)
@@ -1020,7 +1097,12 @@ function handThrow(h, now) {
   const ready = h.upFor > 0.1 && now - h.cockedAt < 0.7;
 
   if (h.group.visible) {
-    const v = handVelocity(h, now, 0.07);
+    // Your hand was back behind you and the cameras have just found it again on your throwing side.
+    if (gap > 0.1 && now - h.tookBack < 0.6 && across > -0.1) h.back_in = { t: now, ahead, from: at.clone(), seen: [] };
+    if (ahead < 0.12 && palmNow.y - headAt.y > -0.45 && across > -0.2) h.tookBack = now;
+    if (h.back_in) windupThrow(h, now, at, ahead, across);   // it judges this moment on its own
+
+    const v = h.ball && !h.back_in && handVelocity(h, now, 0.07);
     if (v && now - h.found > 0.07) {                  // let tracking settle after it finds your hand again
       const speed = v.length(), forward = v.dot(headFwd);
       if (!h.throwing && ready && across > -0.1 && speed > 2 && forward > 0.55 * speed && v.y > -0.75 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
@@ -1031,7 +1113,7 @@ function handThrow(h, now) {
         const arm = armReach(h, now, palmNow);           // hold on until your arm is all the way out
         th.ahead = ahead; th.gained = gained;
         if ((arm.out && ahead > IN_FRONT) || speed < th.peak * 0.3 || now - th.start > 0.7) {
-          if (gained > 0.3 && ahead > IN_FRONT && across > -0.25 && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
+          if (gained > 0.3 && ahead > IN_FRONT && across > -0.35 && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
           else { h.throwing = null; h.cockedAt = -9; }  // stopped short: a pump fake, you keep it
         }
       }
@@ -1087,7 +1169,7 @@ function trustHand(model, other, side, wrist, now) {
   const t = model.trust || (model.trust = { at: null, seen: -9, own: 0, doubt: -1 });
   const at = wrist.clone().sub(rig.position), own = acrossBody(wrist) * side, gap = now - t.seen;
   const moved = t.at ? at.distanceTo(t.at) : 0, o = other.trust;
-  const wrongSide = own < -0.4 || (t.at && gap > 0.1 && own < -0.05 && t.own > 0.05);   // came back on the far side
+  const wrongSide = own < -0.4 || (t.at && gap > 0.1 && own < -0.2 && t.own > 0.05);   // came back on the far side
   const isOther = t.at && o && o.at && now - o.seen < 0.3 && at.distanceTo(o.at) < 0.16 && moved > 0.3 && gap > 0.05;
   const teleport = t.at && gap < 0.1 && moved > 0.45;
   if (wrongSide || isOther || teleport) {
@@ -1123,7 +1205,7 @@ function updateVRHands(now, dt) {
       });
       model.group.visible = true;
       const gripping = readGesture(model, null);      // read the real hand first
-      collideHand(model); model.place(); grabAndThrow(model, gripping && !model.ball, now);
+      collideHand(model); if (model.ball) wrapGrip(model); model.place(); grabAndThrow(model, gripping && !model.ball, now);
     } else if (src.gripSpace && input.grip.visible) { // controllers
       input.grip.getWorldPosition(wp); input.grip.getWorldQuaternion(wq);
       wq.multiply(tilt.setFromEuler(new THREE.Euler(-0.6, 0, -1.4 * side)));
@@ -1134,7 +1216,7 @@ function updateVRHands(now, dt) {
       fakePose(model, wp, wq, [thumb, trigger, grip, grip, grip]);
       model.group.visible = true;
       const gripping = readGesture(model, grip > 0.5);
-      collideHand(model); grabAndThrow(model, gripping && !model.ball, now);
+      collideHand(model); if (model.ball) wrapGrip(model); grabAndThrow(model, gripping && !model.ball, now);
     }
   }
 }
