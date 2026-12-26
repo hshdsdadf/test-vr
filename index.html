@@ -21,6 +21,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as CANNON from 'cannon-es';
 import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 
 const info = document.getElementById('info');
 const scene = new THREE.Scene();
@@ -837,6 +838,7 @@ function flyBalls(dt) {
     if (!b.flying) continue;
     const v = body.velocity, speed = v.length();
     v.scale(1 / (1 + DRAG * speed * dt), v);
+    v.y -= world.gravity.y * (b.carry || 0) * dt;
     if (speed < 1) continue;
     b.spin += dt * 62;                                  // about 10 turns a second
     aim.setFromUnitVectors(UPY, nose.set(v.x, v.y, v.z).normalize());
@@ -876,12 +878,12 @@ function giveBall() {
   h.ball = makeBall(); h.ball.flying = false;
   h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
   h.ball.body.position.copy(h.bones[0].position);
-  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9;
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9; h.reaches = [];
 }
 
 // ---------- holding and throwing ----------
 // Your eyes aim, your arm speed sets the power.
-const THROW = { easy: 1.8, hardest: 9 };              // hand speed (m/s) for the softest and the longest throw
+const THROW = { easy: 2, hardest: 11 };              // hand speed (m/s) for the softest and the longest throw
 const headFwd = new THREE.Vector3(), gaze = new THREE.Vector3(), palmNow = new THREE.Vector3(), local = new THREE.Vector3();
 const seat = new THREE.Vector3(), offsetFromHead = new THREE.Vector3(), turnQ = new THREE.Quaternion();
 const layBall = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0.3, 0, 'YXZ'));  // nose forward in your grip
@@ -902,6 +904,18 @@ function addMoment(th, v) {
   th.speeds.push(speed); th.peak = Math.max(th.peak, speed);
   th.moves.addScaledVector(v, speed); th.looks.add(gaze);        // fast moments count most
 }
+// how far your hand is from your throwing shoulder, and whether your arm has finished reaching
+const shoulder = new THREE.Vector3();
+function armReach(h, now, palm) {
+  shoulder.set(headAt.x - headFwd.z * 0.17, headAt.y - 0.22, headAt.z + headFwd.x * 0.17);
+  const reach = palm.distanceTo(shoulder);
+  h.reaches.push({ t: now, d: reach });
+  while (h.reaches.length > 2 && now - h.reaches[1].t >= 0.07) h.reaches.shift();
+  const grew = reach - h.reaches[0].d;
+  return { reach, out: reach > OUT && now - h.reaches[0].t >= 0.05 && grew < 0.015 };
+}
+const IN_FRONT = 0.28;                                  // metres in front of your face before the ball can leave
+const OUT = 0.44;                                       // metres from the shoulder that counts as arm extended
 function throwControl(now) {
   checkClap(now);
   const h = hands.right;
@@ -935,22 +949,24 @@ function throwControl(now) {
     const v = handVelocity(h, now);
     if (v) {
       const speed = v.length();
-      if (!h.throwing && cocked && speed > THROW.easy && v.dot(headFwd) > 0.2 * speed) h.throwing = newThrow(now);
+      if (!h.throwing && cocked && speed > THROW.easy && v.dot(headFwd) > 0.55 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
       const th = h.throwing;
       if (th) {
         addMoment(th, v);
         const gained = ahead - h.back;
-        // let go out in front, just as the arm passes its fastest
-        if ((gained > 0.25 && ahead > 0.15 && speed < th.peak * 0.95) || (gained > 0.25 && ahead > 0.42) || speed < th.peak * 0.5 || now - th.start > 0.5) {
-          if (gained > 0.2) launch(h, th);
-          else h.throwing = null;
+        // hold on until your arm is all the way out
+        const arm = armReach(h, now, palmNow);
+        th.ahead = ahead; th.gained = gained;
+        if ((arm.out && ahead > IN_FRONT) || speed < th.peak * 0.3 || now - th.start > 0.7) {
+          if (gained > 0.3 && ahead > IN_FRONT && arm.reach > OUT) launch(h, th);
+          else h.throwing = null;                       // stopped short: a pump fake, you keep it
         }
       }
     }
   } else {
     // out of the cameras' sight: finish a throw already under way, otherwise keep hold of the ball
     if (h.throwing && now - h.seen > 0.1) {
-      if (h.throwing.peak > 2.5) return launch(h, h.throwing);
+      if (h.throwing.peak > 2.5 && h.throwing.ahead > IN_FRONT && h.throwing.gained > 0.3) return launch(h, h.throwing);
       h.throwing = null;
     }
     body.position.copy(seat.copy(headAt).add(offsetFromHead));
@@ -960,7 +976,7 @@ function throwControl(now) {
   if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
 }
 // bare hands: the cameras can't see behind your head, so the whole throw happens where they can
-const HANDTHROW = { easy: 1.5, hardest: 6.5 };          // shorter motion than a full windup, so less hand speed needed
+const HANDTHROW = { easy: 2.2, hardest: 8.5 };          // shorter motion than a full windup, so less hand speed needed
 function handThrow(h, now) {
   const { body, mesh } = h.ball;
   let ahead, gap = 0;
@@ -1007,24 +1023,26 @@ function handThrow(h, now) {
     const v = handVelocity(h, now, 0.07);
     if (v && now - h.found > 0.07) {                  // let tracking settle after it finds your hand again
       const speed = v.length(), forward = v.dot(headFwd);
-      if (!h.throwing && ready && speed > 2 && forward > 0.45 * speed && v.y > -0.75 * speed) h.throwing = newThrow(now);
+      if (!h.throwing && ready && speed > 2 && forward > 0.55 * speed && v.y > -0.75 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
       const th = h.throwing;
       if (th) {
         addMoment(th, v);
         const gained = ahead - h.back;
-        const let_go = (gained > 0.2 && ahead > 0.2 && speed < th.peak * 0.93) || (gained > 0.32 && ahead > 0.54);
-        if (let_go || speed < th.peak * 0.5 || now - th.start > 0.5) {
-          if (gained > 0.15 && th.peak > 2.3) launch(h, th, HANDTHROW);
-          else { h.throwing = null; h.cockedAt = -9; }
+        const arm = armReach(h, now, palmNow);           // hold on until your arm is all the way out
+        th.ahead = ahead; th.gained = gained;
+        if ((arm.out && ahead > IN_FRONT) || speed < th.peak * 0.3 || now - th.start > 0.7) {
+          if (gained > 0.3 && ahead > IN_FRONT && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
+          else { h.throwing = null; h.cockedAt = -9; }  // stopped short: a pump fake, you keep it
         }
       }
     }
   } else if (h.throwing && now - h.seen > 0.1) {
-    if (h.throwing.peak > 2.6) return launch(h, h.throwing, HANDTHROW);
+    if (h.throwing.peak > 2.6 && h.throwing.ahead > IN_FRONT && h.throwing.gained > 0.3) return launch(h, h.throwing, HANDTHROW);
     h.throwing = null;
   }
   if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
 }
+const LEVEL = 0.17;                                     // head tilt (about 10 degrees) that still counts as level
 function launch(h, th, range = THROW) {
   const b = h.ball, { body } = b;
   h.ball = null; h.throwing = null; h.cockedAt = -9;
@@ -1032,7 +1050,7 @@ function launch(h, th, range = THROW) {
   const top = th.speeds.sort((a, c) => c - a).slice(0, 3);
   const peak = top.reduce((a, c) => a + c, 0) / top.length;
   const power = clamp((peak - range.easy) / (range.hardest - range.easy), 0, 1);
-  const speed = 6 + (MAX_SPEED - 6) * Math.pow(power, 1.1);
+  const speed = 6 + (MAX_SPEED - 6) * Math.pow(power, 1.4);   // your arm speed; the long balls take a real rip
 
   // left and right: where you're looking. A normal follow-through across your body is ignored;
   // only swinging well off to one side steers the ball that way.
@@ -1042,12 +1060,11 @@ function launch(h, th, range = THROW) {
   const free = off > 0 ? 0.95 : 0.55;
   if (range === THROW) yaw += Math.sign(off) * Math.min(0.7, Math.max(0, Math.abs(off) - free) * 0.8);
 
-  // height: yours to choose. Look level and snap for a dot, look up (or swing upward) to lob it.
-  // A normal throw finishes slightly downward, so only a swing flatter or higher than that adds loft.
+  // height: your head alone. Level (or a little up) is a low dot; only tipping it up past that lobs.
   const eyes = Math.asin(clamp(look.y, -1, 1));
-  const armPitch = Math.atan2(move.y, Math.hypot(move.x, move.z));
-  const lift = clamp(armPitch + 0.15, 0, 0.6) * (range === THROW ? 0.9 : 0.7);
-  const pitch = clamp(0.07 + 0.12 * power + (eyes > 0 ? eyes * 1.2 : eyes * 0.6) + lift, -0.3, 0.82);
+  const raised = Math.max(0, eyes - LEVEL), lowered = Math.min(0, eyes + LEVEL);
+  const pitch = clamp(0.04 + 0.04 * power + raised * 2 + lowered * 0.8, -0.3, 0.82);
+  b.carry = (0.2 + 0.5 * power) * clamp(1 - raised / 0.2, 0, 1);   // the harder the dot, the longer it holds its line
 
   body.type = CANNON.Body.DYNAMIC; body.collisionResponse = true; body.wakeUp();
   body.velocity.set(Math.sin(yaw) * Math.cos(pitch) * speed, Math.sin(pitch) * speed, Math.cos(yaw) * Math.cos(pitch) * speed);
@@ -1121,11 +1138,33 @@ function updatePreview(t) {
   }
 }
 
+// ---------- play picker ----------
+// Floats over your left forearm, on the same side as the back of your hand. Blank for now.
+const picker = new THREE.Group();
+{
+  const slab = (w, h, d, r, color, y) => { const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 4, r), mat(color)); m.position.y = y; picker.add(m); return m; };
+  const body = slab(0.1, 0.016, 0.14, 0.007, 0x26282d, 0);
+  const edge = new THREE.Mesh(body.geometry, ink); edge.scale.set(1.04, 1.18, 1.03); picker.add(edge);
+  slab(0.086, 0.005, 0.124, 0.002, 0x6d7178, 0.0075);                    // bezel
+  slab(0.078, 0.004, 0.116, 0.0018, 0xe4e6e8, 0.0092);                   // empty screen: plays go here later
+  for (const z of [-0.078, 0.078]) slab(0.06, 0.01, 0.012, 0.004, 0x45484f, -0.001);   // end clips
+  scene.add(picker);
+}
+const pickerOffset = new THREE.Vector3();
+function placePicker() {
+  const h = hands.left, wrist = h.bones[0];
+  picker.visible = h.group.visible;
+  if (!picker.visible) return;
+  picker.position.copy(wrist.position).add(pickerOffset.set(0, 0.032, 0.145).applyQuaternion(wrist.quaternion));
+  picker.quaternion.copy(wrist.quaternion);
+}
+
 renderer.setAnimationLoop(time => {
   const dt = Math.min(0.05, Math.max(0.001, (time - lastTime) / 1000)); lastTime = time;
   if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); throwControl(time / 1000); } else updatePreview(time / 1000);
   stepPhysics(dt);
   for (const name of ['left', 'right']) if (hands[name].group.visible) hands[name].place();
+  placePicker();
   renderer.render(scene, camera);
 });
 
