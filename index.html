@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Raccoon VR</title>
 <style>
-  html,body{margin:0;height:100%;overflow:hidden;background:#7fd0ff;font-family:ui-rounded,"Comic Sans MS",system-ui,sans-serif}
+  html,body{margin:0;height:100%;overflow:hidden;background:#1c1310;font-family:ui-rounded,"Comic Sans MS",system-ui,sans-serif}
   #ui{position:fixed;left:0;right:0;bottom:24px;text-align:center;pointer-events:none}
   #ui div{display:inline-block;background:#2b2340;color:#fff;padding:12px 18px;border-radius:16px;max-width:88%}
   #go{pointer-events:auto;margin-top:10px;font:inherit;font-size:22px;font-weight:bold;border:4px solid #2b2340;border-radius:40px;padding:12px 34px;background:#ffd23f;color:#2b2340}
@@ -14,7 +14,7 @@
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
 </head>
 <body>
-<div id="ui"><div>Left stick: walk &nbsp; Grip: grab / unzip &nbsp; Reach behind: backpack<br>Right stick: turn and height &nbsp; Left wrist: PawPad<br><button id="go" disabled>Loading...</button></div></div>
+<div id="ui"><div>Left stick: walk &nbsp; Grip: grab / climb wood &nbsp; Reach behind: backpack<br>Right stick: turn and height &nbsp; Left wrist: PawPad<br><button id="go" disabled>Loading...</button></div></div>
 <script type="module">
 import * as THREE from 'three';
 
@@ -26,15 +26,14 @@ renderer.xr.setReferenceSpaceType('local-floor');
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog(0xbfe8ff, 22, 60);
 const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.03, 200);
 camera.position.set(0,1.5,0);
 const rig = new THREE.Group();          // the player; moving this moves you
 rig.add(camera); scene.add(rig);
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x7a6aa8, 1.5));
-const sun = new THREE.DirectionalLight(0xfff0cc, 1.7);
-sun.position.set(4,8,3); scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xfff4e6, 0x8a6f86, 1.7));
+const sun = new THREE.DirectionalLight(0xfff0cc, 1.5);     // daylight
+sun.position.set(-2,3,2); scene.add(sun);
 
 /* ---------- cartoon look ---------- */
 const ramp = new THREE.DataTexture(new Uint8Array([120,190,255]),3,1,THREE.RedFormat);
@@ -455,116 +454,515 @@ function curlPaw(a, index, grip, thumb, dt){
   a.thumb[0].rotation.y = a.thumbYaw - a.side*a.curl[2]*0.45;
 }
 
-/* ---------- world: cartoon backyard ---------- */
-const sky = new THREE.Mesh(new THREE.SphereGeometry(100,32,16), new THREE.ShaderMaterial({
-  side:THREE.BackSide, depthWrite:false, fog:false,
-  vertexShader:`varying vec3 p; void main(){p=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
-  fragmentShader:`varying vec3 p; void main(){ float h=clamp(normalize(p).y,0.0,1.0);
-    gl_FragColor=vec4(mix(vec3(0.52,0.80,1.0), vec3(0.05,0.24,0.80), pow(h,0.6)),1.0);
-    #include <colorspace_fragment>
-  }`}));
-scene.add(sky);
-const cloudMat = new THREE.MeshBasicMaterial({color:0xffffff, fog:false});
-for(let i=0;i<9;i++){
-  const c=new THREE.Group(); const a=i/9*Math.PI*2+rnd();
-  c.position.set(Math.cos(a)*65, 16+rnd()*18, Math.sin(a)*65); scene.add(c);
-  for(let k=0;k<5;k++) mesh(ball,cloudMat,c,(k-2)*3,rnd(),0).scale.setScalar(2+rnd()*2);
+/* ---------- world: the hideout, a crooked little shed ---------- */
+scene.background=new THREE.Color(0x120a0c);
+const ROOM={x0:-1.8, x1:1.8, z0:-1.8, z1:1.4, h:1.75, rise:0.65};
+const LOFT=0.8;
+const roofY=x=>ROOM.h+ROOM.rise*(1-Math.min(Math.abs(x),1.8)/1.8);
+const BOX={x:0.82,z:-0.72,yaw:-0.82,w:0.62,d:0.38,h:0.3,t:0.028};
+
+/* solid shapes: paws stop on them, things rest on them, and most can be climbed */
+const solids=[];
+const boxSolid=(x,y,z,hx,hy,hz,yaw=0,flags={})=>{ const o={kind:'box',x,y,z,hx,hy,hz,cos:Math.cos(yaw),sin:Math.sin(yaw),reach:Math.hypot(hx,hz),grip:true,stand:true,body:true,...flags}; solids.push(o); return o; };
+const canSolid=(x,z,rad,top,flags={})=>solids.push({kind:'can',x,z,rad,top,reach:rad,grip:true,stand:true,body:true,...flags});
+
+/* ---- painted wood: seven different boards on one sheet, plus a plain white strip ---- */
+const STRIPS=8;
+const woodTex=(()=>{
+  const W=1024, H=128, c=document.createElement('canvas'); c.width=W; c.height=H*STRIPS;
+  const g=c.getContext('2d'), img=g.createImageData(W,H*STRIPS), px=img.data;
+  const hash=(x,y)=>{ const n=Math.sin(x*127.1+y*311.7)*43758.5453; return n-Math.floor(n); };
+  const smooth=t=>t*t*(3-2*t), mix=(a,b,t)=>a+(b-a)*t;
+  const noise=(x,y,cells,seedY)=>{                          // smooth noise that repeats along the board
+    const fx=x/W*cells, x0=Math.floor(fx), y0=Math.floor(y), tx=smooth(fx-x0), ty=smooth(y-y0);
+    const h=(i,j)=>hash(((i%cells)+cells)%cells+seedY,j);
+    return mix(mix(h(x0,y0),h(x0+1,y0),tx), mix(h(x0,y0+1),h(x0+1,y0+1),tx), ty);
+  };
+  for(let k=0;k<STRIPS;k++){
+    const knots=k<3?Array.from({length:1},(_,i)=>({x:120+hash(k,i+3)*780, y:34+hash(k+9,i)*60, r:7+hash(i,k+2)*7})):[];
+    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+      let r=255,gg=255,b=255;
+      if(k<7){
+        let warp=(noise(x,y/55,5,k*17)-0.5)*34+(noise(x,y/18,13,k*31)-0.5)*9, core=0, halo=0;
+        for(const n of knots){
+          let dx=x-n.x; if(dx>W/2) dx-=W; if(dx<-W/2) dx+=W;
+          const dy=y-n.y, d=Math.hypot(dx/2.4,dy);
+          warp+=Math.sign(dy||1)*n.r*1.5*Math.exp(-((dx/2.4)**2+dy*dy*0.35)/(n.r*n.r*5));
+          core=Math.max(core,clamp01((n.r-d)/3)*0.78); halo=Math.max(halo,Math.exp(-((d-n.r*1.45)**2)/5));
+        }
+        const ring=(y+warp)/17+noise(x,(y+warp)/17,4,k*7)*1.4;
+        const f=ring-Math.floor(ring);
+        const grain=Math.pow(f,3.5)*(0.35+0.65*noise(x,(y+warp)/23,7,k*3));      // soft edge one side, crisp the other
+        const tone=(noise(x,y/44,3,k*11)-0.5)*0.16+(noise(x,y/2.3,42,k*5)-0.5)*0.09;
+        const dark=Math.min(1,grain*0.7+halo*0.35);
+        const lip=Math.max(0,1-y/9)*0.07-Math.max(0,1-(H-1-y)/12)*0.1;
+        const l=1+tone+lip;
+        r=mix(244,150,dark)*l; gg=mix(236,100,dark)*l; b=mix(226,80,dark)*l;
+        if(core>0){ const ringIn=0.85+0.15*Math.sin(Math.hypot((x-knots[0].x)/2.4,y-knots[0].y)*1.6); r=mix(r,112*ringIn,core); gg=mix(gg,68*ringIn,core); b=mix(b,54*ringIn,core); }
+      }
+      const i=((k*H+y)*W+x)*4; px[i]=r; px[i+1]=gg; px[i+2]=b; px[i+3]=255;
+    }
+  }
+  g.putImageData(img,0,0);
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace; t.wrapS=THREE.RepeatWrapping; t.anisotropy=8;
+  return t;
+})();
+function clamp01(v){ return v<0?0:v>1?1:v; }
+const stripV=(k,f)=>1-(k+1)/STRIPS+(0.04+clamp01(f)*0.92)/STRIPS;
+
+/* ---- the light is painted straight onto the wood: warm by the windows and bulb, cool and dim in corners ---- */
+const woodM=new THREE.MeshBasicMaterial({map:woodTex,vertexColors:true,toneMapped:false});
+const lineM=new THREE.MeshBasicMaterial({color:0x1c0f14,side:THREE.BackSide});
+const WINDOWS=[{p:[ROOM.x0+0.1,0.95,0.22],n:[1,0,0],i:1.15},{p:[0.66,0.96,ROOM.z0+0.1],n:[0,0,1],i:0.75},{p:[-0.62,0.94,ROOM.z1-0.1],n:[0,0,-1],i:0.8}];
+const LAMP=[-0.3,1.14,-0.4];
+function lightAt(p,n,lamp){
+  const up=n.y*0.5+0.5;
+  let r=0.34+up*0.2, g=0.29+up*0.17, b=0.36+up*0.14;                 // soft purple shade, like the paws
+  const add=(P,power,reach,col,emit)=>{
+    const lx=P[0]-p.x, ly=P[1]-p.y, lz=P[2]-p.z, d=Math.hypot(lx,ly,lz)||1e-3;
+    const facing=clamp01((n.x*lx+n.y*ly+n.z*lz)/d*0.75+0.25);
+    const front=emit?0.3+0.7*clamp01(-(emit[0]*lx+emit[1]*ly+emit[2]*lz)/d*1.6):1;
+    const k=power*facing*front/(1+(d/reach)**2);
+    r+=col[0]*k; g+=col[1]*k; b+=col[2]*k;
+  };
+  for(const w of WINDOWS) add(w.p,w.i,0.95,[1,0.82,0.52],w.n);
+  if(lamp) add(LAMP,0.85,0.7,[1,0.62,0.27]);
+  // creases where surfaces meet
+  const near=(d,own)=>own>0.7?1:0.56+0.44*clamp01(d/0.34);
+  let ao=near(p.x-ROOM.x0,Math.abs(n.x))*near(ROOM.x1-p.x,Math.abs(n.x))*near(p.z-ROOM.z0,Math.abs(n.z))*near(ROOM.z1-p.z,Math.abs(n.z))*near(p.y,Math.abs(n.y))*near(roofY(p.x)-p.y,Math.abs(n.y));
+  // shade under the loft, the workbench
+  if(p.y<LOFT-0.07) ao*=1-0.4*clamp01((0.1-p.x)/0.25)*clamp01((-1.0-p.z)/0.25);
+  if(p.y<0.39) ao*=1-0.35*clamp01((p.x-0.6)/0.15)*clamp01((-1.34-p.z)/0.15);
+  ao=Math.max(ao,0.3);
+  return [r*ao,g*ao,b*ao];
 }
-const grassTex = canvasTex(256,(g,s)=>{
-  g.fillStyle='#74c94f'; g.fillRect(0,0,s,s);
-  for(let i=0;i<260;i++){
-    g.fillStyle=['#68bc45','#83d65b','#5fae3f'][(rnd()*3)|0];
-    g.beginPath(); g.ellipse(rnd()*s,rnd()*s,2+rnd()*7,2+rnd()*4,0,0,7); g.fill();
+const lit=[];                                   // everything that needs repainting when the bulb is switched
+function paint(geo,matrix){                     // bake both versions: bulb on, bulb off
+  const P=geo.attributes.position, T=geo.attributes.tint, n=P.count, on=new Float32Array(n*3), off=new Float32Array(n*3);
+  const nm=new THREE.Matrix3().getNormalMatrix(matrix), p=new THREE.Vector3(), nn=new THREE.Vector3(), N=geo.attributes.normal;
+  for(let i=0;i<n;i++){
+    p.fromBufferAttribute(P,i).applyMatrix4(matrix); nn.fromBufferAttribute(N,i).applyMatrix3(nm).normalize();
+    const a=lightAt(p,nn,true), b=lightAt(p,nn,false);
+    for(let j=0;j<3;j++){ on[i*3+j]=T.array[i*3+j]*a[j]; off[i*3+j]=T.array[i*3+j]*b[j]; }
+  }
+  const C=geo.attributes.color; if(C){ C.array.set(on); C.needsUpdate=true; } else geo.setAttribute('color',new THREE.BufferAttribute(on.slice(),3));
+  geo.userData={on,off};
+}
+function glue(list){
+  const out=new THREE.BufferGeometry();
+  const join=arrs=>{ const arr=new Float32Array(arrs.reduce((a,b)=>a+b.length,0)); let at=0; for(const a of arrs){ arr.set(a,at); at+=a.length; } return arr; };
+  for(const name of ['position','normal','uv','color']) if(list[0].attributes[name])
+    out.setAttribute(name,new THREE.BufferAttribute(join(list.map(g=>g.attributes[name].array)),list[0].attributes[name].itemSize));
+  if(list[0].userData.on) out.userData={on:join(list.map(g=>g.userData.on)),off:join(list.map(g=>g.userData.off))};
+  return out;
+}
+
+/* ---- a board: rounded edges, slightly uneven, lighter where the edges have worn ---- */
+function board(w,h,d,color,{inf=0,wob=1,bevel=0.011,wear=1.28,strip=(rnd()*7)|0}={}){
+  const size=[w,h,d], li=size.indexOf(Math.max(w,h,d)), rest=[0,1,2].filter(i=>i!==li);
+  const ti=size[rest[0]]<=size[rest[1]]?rest[0]:rest[1], wi=rest.find(i=>i!==ti);
+  const L=size[li]+inf*2, a=size[wi]/2+inf, c=size[ti]/2+inf;
+  const bv=Math.min(bevel,a*0.45,c*0.45,L*0.2);
+  const odd=!((wi===(li+1)%3)&&(ti===(li+2)%3));
+  const pos=[], uv=[], tint=[], base=new THREE.Color(color), uOff=rnd(), ph=rnd()*9;
+  const seg=Math.max(1,Math.ceil((L-bv*2)/0.17));
+  const rings=[[-L/2,1]]; for(let i=0;i<=seg;i++) rings.push([-L/2+bv+(L-bv*2)*i/seg,0]); rings.push([L/2,1]);
+  const ring=([x,end])=>{
+    const wobble=wob?Math.sin(x*7+ph)*0.0025+Math.sin(x*19+ph*3)*0.0012:0;
+    const A=a+(wob?wobble:0)-(end?bv:0), C=c-(end?bv:0);
+    return [[A,-C+bv],[A,C-bv],[A-bv,C],[-A+bv,C],[-A,C-bv],[-A,-C+bv],[-A+bv,-C],[A-bv,-C]].map(([y,z])=>[x,y,z]);
+  };
+  const R=rings.map(ring);
+  const vert=(p,bright,face)=>{
+    const out=[0,0,0]; out[li]=p[0]; out[wi]=p[1]; out[ti]=p[2]; pos.push(...out);
+    const across=face===0||face===4?(p[2]+c)/(2*c)*0.3+0.3:(p[1]+a)/(2*a);
+    uv.push((p[0]+L/2)/1.5+uOff, stripV(strip,across));
+    const ends=0.74+0.26*clamp01((L/2-Math.abs(p[0]))/0.12);                       // darker toward the ends
+    tint.push(base.r*bright*ends, base.g*bright*ends, base.b*bright*ends);
+  };
+  const tri=(p,q,r,bright,face)=>{ vert(p,bright,face); vert(odd?r:q,bright,face); vert(odd?q:r,bright,face); };
+  for(let i=0;i<R.length-1;i++) for(let j=0;j<8;j++){
+    const A=R[i][j], B=R[i][(j+1)%8], C=R[i+1][(j+1)%8], D=R[i+1][j];
+    const endBevel=i===0||i===R.length-2, bright=(j%2||endBevel)?wear:1;
+    tri(A,B,C,bright,j); tri(A,C,D,bright,j);
+  }
+  for(const [r,s] of [[R[0],-1],[R[R.length-1],1]]) for(let j=0;j<8;j++){
+    const mid=[r[0][0],0,0];
+    if(s>0) tri(mid,r[j],r[(j+1)%8],0.72,2); else tri(mid,r[(j+1)%8],r[j],0.72,2);
+  }
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));
+  geo.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
+  geo.setAttribute('tint',new THREE.Float32BufferAttribute(tint,3));
+  geo.computeVertexNormals();
+  return geo;
+}
+/* any other shape painted the same way */
+function tinted(geo,color,strip=7){
+  const g=geo.index?geo.toNonIndexed():geo, n=g.attributes.position.count, c=new THREE.Color(color), t=new Float32Array(n*3), U=g.attributes.uv;
+  for(let i=0;i<n;i++){ t[i*3]=c.r; t[i*3+1]=c.g; t[i*3+2]=c.b; if(strip===7) U.setXY(i,0.5,stripV(7,0.5)); }
+  g.setAttribute('tint',new THREE.BufferAttribute(t,3)); return g;
+}
+/* things that never move are glued into one big mesh, so it's cheap to draw */
+const wood=[], lines=[];
+const tmpE=new THREE.Euler(), tmpQ=new THREE.Quaternion(), ONE=new THREE.Vector3(1,1,1);
+const mat4=(x,y,z,rx=0,ry=0,rz=0)=>new THREE.Matrix4().compose(new THREE.Vector3(x,y,z), tmpQ.setFromEuler(tmpE.set(rx,ry,rz)), ONE);
+function bake(geo,m){ paint(geo,m); geo.applyMatrix4(m); wood.push(geo); }
+function outline(w,h,d,m,r,opts){ const g=board(w,h,d,0,{...opts,inf:r}); g.deleteAttribute('tint'); g.deleteAttribute('uv'); g.deleteAttribute('normal'); g.applyMatrix4(m); lines.push(g); }
+function plank(w,h,d,x,y,z,{rx=0,ry=0,rz=0,tint=pick(WALLT),ink=0.0035,...opts}={}){
+  const m=mat4(x,y,z,rx,ry,rz), s=seed;
+  bake(board(w,h,d,tint,opts),m);
+  if(ink){ const next=seed; seed=s; outline(w,h,d,m,ink,opts); seed=next; }
+}
+function beam(w,h,d,x,y,z,flags={}){ plank(w,h,d,x,y,z,{tint:pick(BEAMT),ink:0.006,bevel:0.016}); boxSolid(x,y,z,w/2,h/2,d/2,0,{stand:false,body:false,...flags}); }
+function woodMesh(w,h,d,color,parent,x=0,y=0,z=0,{ink=0.0045,rz=0,...opts}={}){      // a board on something that can move
+  const s=seed, geo=board(w,h,d,color,opts), m=new THREE.Mesh(geo,woodM); m.position.set(x,y,z); m.rotation.z=rz; parent.add(m);
+  m.updateWorldMatrix(true,false); paint(geo,m.matrixWorld); lit.push(geo);
+  if(ink){ const next=seed; seed=s; const hull=board(w,h,d,0,{...opts,inf:ink}); seed=next; m.add(new THREE.Mesh(hull,lineM)); }
+  return m;
+}
+const nail=(x,y,z)=>bake(tinted(new THREE.SphereGeometry(0.01,6,4),0x8d8a94),mat4(x,y,z));
+const pick=list=>list[(rnd()*list.length)|0];
+const WALLT=[0xb07c52,0xa2704a,0xb98659,0x946648,0xb07c52,0x8d735f], BEAMT=[0x6b422f,0x5f3a2a], FLOORT=[0x8c5c41,0x7d523a,0x99674a,0x7c6051], ROOFT=[0x7a5140,0x694536];
+const flat=(hex,opts={})=>new THREE.MeshBasicMaterial({color:hex,toneMapped:false,...opts});
+
+/* floor */
+for(let z=ROOM.z0+0.12; z<ROOM.z1+0.1; z+=0.235){
+  let x=ROOM.x0-0.05;
+  while(x<ROOM.x1){ let len=0.9+rnd()*1.1; if(ROOM.x1+0.05-x-len<0.45) len=ROOM.x1+0.05-x; plank(len-0.008,0.04,0.228,x+len/2,-0.021-rnd()*0.003,z,{tint:pick(FLOORT),ink:0.0025,bevel:0.008}); nail(x+0.045,-0.003,z-0.06); nail(x+0.045,-0.003,z+0.06); x+=len; }
+}
+/* walls: upright boards, none of them quite straight */
+function wall(axis,at,out,from,to,topAt){
+  for(let u=from; u<to-0.01;){
+    let w=0.17+rnd()*0.08; if(to-u-w<0.12) w=to-u;
+    const c=u+w/2, h=Math.max(topAt(u),topAt(u+w),topAt(c))+0.02, tint=pick(WALLT), lean=(rnd()-0.5)*0.008, deep=at+out*(0.016+rnd()*0.005);
+    if(axis==='z') plank(w-0.006,h,0.032,c,h/2,deep,{rz:lean,tint}); else plank(0.032,h,w-0.006,deep,h/2,c,{rx:lean,tint});
+    for(const y of [0.12,1.27]) if(axis==='z') nail(c,y+(rnd()-0.5)*0.03,at-out*0.001); else nail(at-out*0.001,y+(rnd()-0.5)*0.03,c);
+    u+=w;
+  }
+}
+wall('z',ROOM.z0,-1,ROOM.x0,ROOM.x1,roofY); wall('z',ROOM.z1,1,ROOM.x0,ROOM.x1,roofY);
+wall('x',ROOM.x0,-1,ROOM.z0,ROOM.z1,()=>ROOM.h); wall('x',ROOM.x1,1,ROOM.z0,ROOM.z1,()=>ROOM.h);
+/* roof boards */
+const slope=Math.atan2(ROOM.rise,1.8), runLen=Math.hypot(1.8,ROOM.rise);
+for(const s of [-1,1]) for(let d=0.12; d<runLen; d+=0.235){
+  const x=s*(1.8-d*Math.cos(slope)), y=ROOM.h+d*Math.sin(slope)+0.035;
+  plank(0.228,0.03,3.26,x,y,-0.2,{rz:-s*slope,tint:pick(ROOFT)});
+}
+const darkM=flat(0x1c0f14,{side:THREE.DoubleSide});          // nothing but dark behind the boards
+for(const [pw,ph,x,z,ry] of [[3.8,2.6,0,ROOM.z0-0.06,0],[3.8,2.6,0,ROOM.z1+0.06,0],[3.4,1.9,ROOM.x0-0.06,-0.2,Math.PI/2],[3.4,1.9,ROOM.x1+0.06,-0.2,Math.PI/2]])
+  mesh(new THREE.PlaneGeometry(pw,ph),darkM,scene,x,ph/2-0.05,z).rotation.y=ry;
+for(const s of [-1,1]) mesh(new THREE.PlaneGeometry(runLen+0.15,3.45),darkM,scene,s*0.93,ROOM.h+ROOM.rise/2+0.11,-0.2).rotation.set(Math.PI/2,0,-s*slope,'ZXY');
+
+/* frame: corner posts, one rail, top trim, tie beams and ridge */
+for(const x of [ROOM.x0+0.05,ROOM.x1-0.05]) for(const z of [ROOM.z0+0.05,ROOM.z1-0.05]) beam(0.1,ROOM.h,0.1,x,ROOM.h/2,z);
+beam(3.5,0.08,0.05,0,1.27,ROOM.z0+0.025);
+beam(3.5,0.08,0.05,0,1.27,ROOM.z1-0.025);
+for(const x of [ROOM.x0+0.025,ROOM.x1-0.025]){ beam(0.05,0.08,3.1,x,1.27,-0.2); beam(0.07,0.09,3.14,x,ROOM.h-0.02,-0.2); }
+for(const s of [-1,1]) for(const z of [ROOM.z0+0.035,ROOM.z1-0.035]) plank(runLen,0.08,0.05,s*0.9,ROOM.h+ROOM.rise/2-0.04,z,{rz:-s*slope,tint:BEAMT[0],ink:0.005});
+for(const z of [-1.3,-0.4,0.55]) beam(3.6,0.1,0.09,0,ROOM.h,z);
+beam(0.1,0.1,3.14,0,ROOM.h+ROOM.rise-0.07,-0.2);
+
+/* loft with a ladder, nothing on it */
+for(let z=ROOM.z0+0.12; z<-1.08; z+=0.17) plank(1.93,0.05,0.163,-0.835,LOFT-0.026,z,{tint:pick(FLOORT),ink:0.003});
+boxSolid(-0.835,LOFT-0.03,-1.4,0.965,0.03,0.4,0,{body:true});
+beam(1.95,0.095,0.075,-0.835,LOFT-0.075,-1.03);
+for(const x of [0.09,-1.25]) beam(0.09,LOFT-0.11,0.09,x,(LOFT-0.11)/2,-1.045,{body:true});
+for(const x of [-0.52,-0.15]) beam(0.055,1.05,0.05,x,0.525,-0.955);
+for(const y of [0.15,0.31,0.47,0.63,0.79]){ plank(0.34,0.048,0.042,-0.335,y,-0.95,{tint:0xa8704a,ink:0.005,bevel:0.015}); boxSolid(-0.335,y,-0.955,0.16,0.025,0.02,0,{stand:false,body:false}); nail(-0.52,y,-0.928); nail(-0.15,y,-0.928); }
+
+/* workbench and shelves */
+for(let z=-1.71; z<-1.36; z+=0.117) plank(1.12,0.055,0.112,1.19,0.43,z,{tint:pick([0xc08a58,0xb47d4e]),ink:0.003});
+boxSolid(1.19,0.43,-1.57,0.56,0.028,0.2,0,{body:true});
+for(const x of [0.68,1.7]) for(const z of [-1.73,-1.41]) beam(0.07,0.4,0.07,x,0.2,z);
+plank(1.0,0.035,0.3,1.19,0.14,-1.6,{tint:BEAMT[0],ink:0.005}); boxSolid(1.19,0.14,-1.6,0.5,0.018,0.15,0,{body:false,stand:false});
+for(const y of [0.72,1.08]){
+  plank(0.22,0.045,1.1,1.68,y,-0.42,{tint:0xbd8250,ink:0.005}); boxSolid(1.68,y,-0.42,0.11,0.023,0.55,0,{body:false,stand:false});
+  for(const z of [-0.9,0.06]) plank(0.04,0.2,0.04,1.72,y-0.09,z,{rz:-0.75,tint:BEAMT[0],ink:0.004});
+}
+/* two boards nailed over a hole */
+for(const [y,a] of [[0.9,0.16],[0.66,-0.1]]){ plank(0.03,0.13,0.72,ROOM.x1-0.05,y,0.72,{rx:a,tint:0x97704f,ink:0.005});
+  for(const e of [-0.3,0.3]) nail(ROOM.x1-0.07,y-e*Math.sin(a),0.72+e*Math.cos(a)); }
+
+/* barrel, made of curved staves */
+{ const prof=[[0.168,0],[0.2,0.13],[0.21,0.26],[0.2,0.39],[0.168,0.52]].map(([r,y])=>new THREE.Vector2(r,y));
+  const N=13, at=mat4(-1.55,0,-0.35);
+  for(let i=0;i<N;i++){
+    const g=new THREE.LatheGeometry(prof,3,i/N*Math.PI*2,Math.PI*2/N*0.95), U=g.attributes.uv, k=(rnd()*7)|0, o=rnd();
+    for(let j=0;j<U.count;j++){ const around=U.getX(j), upv=U.getY(j); U.setXY(j,upv*0.35+o,stripV(k,around)); }
+    bake(tinted(g,pick([0xb06d3a,0xa06032,0xbb7840]),0),at.clone());
+  }
+  { const top=new THREE.CircleGeometry(0.168,32).rotateX(-Math.PI/2), U=top.attributes.uv, P=top.attributes.position;
+    for(let j=0;j<U.count;j++) U.setXY(j,P.getZ(j)/0.5+0.3,stripV(4,(P.getX(j)+0.17)/0.34));
+    bake(tinted(top,0xb87c48,0),mat4(-1.55,0.512,-0.35));
+    for(const x of [-0.056,0.056]) bake(tinted(new THREE.BoxGeometry(0.006,0.003,0.3),0x3a2218),mat4(-1.55+x,0.513,-0.35)); }
+  for(const [y,r] of [[0.085,0.196],[0.435,0.196],[0.514,0.17]]){
+    const tube=y>0.5?0.009:0.015;
+    bake(tinted(new THREE.TorusGeometry(r,tube,10,40).rotateX(Math.PI/2),0x767c8c),mat4(-1.55,y,-0.35));
+    const h=new THREE.TorusGeometry(r,tube+0.005,8,40).rotateX(Math.PI/2); h.deleteAttribute('uv'); h.deleteAttribute('normal'); lines.push(h.toNonIndexed().applyMatrix4(mat4(-1.55,y,-0.35)));
+  }
+  canSolid(-1.55,-0.35,0.205,0.52); }
+/* crates: a dark inside, boards on the sides, a frame and a brace */
+function crate(x,y,z,s,ry){
+  const c=Math.cos(ry), sn=Math.sin(ry), put=(w,h,d,lx,ly,lz,tint,extra={})=>plank(w,h,d,x+c*lx+sn*lz,y+s/2+ly,z-sn*lx+c*lz,{ry,tint,ink:0.004,bevel:0.008,...extra});
+  put(s*0.9,s*0.9,s*0.9,0,0,0,0x5a3a26,{ink:0,wob:0});
+  const t=s*0.07, e=s/2-t/2, fr=s*0.14, i=s/2-fr/2;
+  for(const k of [-1,1]){
+    for(let j=-1;j<=1;j++){ put(t,s*0.31,s*0.96,k*(e-t*0.4),j*s*0.315,0,pick([0xc99560,0xbd8955])); put(s*0.96,s*0.31,t,0,j*s*0.315,k*(e-t*0.4),pick([0xc99560,0xbd8955])); put(s*0.96,t,s*0.31,j*0,k*(e-t*0.4),j*s*0.315,0xc99560); }
+    for(const q of [-1,1]){ put(s,fr,t,0,q*i,k*e,0x93603a); put(fr,s,t,q*i,0,k*e,0x93603a); put(t,fr,s,k*e,q*i,0,0x93603a); put(t,s,fr,k*e,0,q*i,0x93603a); }
+    put(s*1.02,fr*0.8,t,0,0,k*(e+0.002),0x9c6840,{rz:0.73});
+  }
+  boxSolid(x,y+s/2,z,s*0.51,s/2,s*0.51,ry);
+}
+crate(-1.52,0,0.98,0.36,0.15); crate(-1.53,0.36,0.99,0.24,-0.25); crate(-1.1,0,1.14,0.24,0.5);
+
+/* windows: bright frosted glass with a soft glow around it. You can't see a thing through them */
+const paneTex=canvasTex(256,(g,s)=>{
+  const gr=g.createRadialGradient(s*0.42,s*0.36,8,s/2,s/2,s*0.72); gr.addColorStop(0,'#ffffff'); gr.addColorStop(0.45,'#fff4cf'); gr.addColorStop(1,'#f4c67e'); g.fillStyle=gr; g.fillRect(0,0,s,s);
+  g.filter='blur(3px)'; g.fillStyle='rgba(255,255,255,.55)'; for(const [x,w] of [[24,34],[74,12]]){ g.beginPath(); g.moveTo(x+90,0); g.lineTo(x+90+w,0); g.lineTo(x-30+w,s); g.lineTo(x-30,s); g.fill(); } g.filter='none';
+});
+const paneM=new THREE.MeshBasicMaterial({map:paneTex,toneMapped:false});
+const glowTex=canvasTex(128,(g,s)=>{ g.fillStyle='#000'; g.fillRect(0,0,s,s); g.filter='blur(13px)'; g.fillStyle='#6b4c22'; g.fillRect(30,30,s-60,s-60); g.filter='none'; });
+const patchTex=canvasTex(128,(g,s)=>{ g.fillStyle='#000'; g.fillRect(0,0,s,s); g.filter='blur(4px)'; g.fillStyle='#6e5026'; for(const x of [13,68]) for(const y of [13,68]) g.fillRect(x,y,47,47); g.filter='none'; });
+const addM=(map,opacity=1)=>new THREE.MeshBasicMaterial({map,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,side:THREE.DoubleSide,opacity,toneMapped:false});
+function windowAt(x,y,z,ry,w,h,reach){
+  const g=new THREE.Group(); g.position.set(x,y,z); g.rotation.y=ry; scene.add(g);       // local +z points into the room
+  mesh(new THREE.PlaneGeometry(w,h),paneM,g,0,0,0.006);
+  const put=(bw,bh,bd,px,py,pz,ink=0.0045)=>woodMesh(bw,bh,bd,0xdcc397,g,px,py,pz,{ink,bevel:0.01,wob:0,wear:1.12});
+  put(w+0.14,0.07,0.055,0,h/2+0.035,0.028); put(w+0.14,0.07,0.055,0,-h/2-0.035,0.028);
+  put(0.07,h,0.055,-w/2-0.035,0,0.028); put(0.07,h,0.055,w/2+0.035,0,0.028);
+  put(0.028,h,0.022,0,0,0.019,0.003); put(w,0.028,0.022,0,0,0.019,0.003);
+  put(w+0.2,0.035,0.1,0,-h/2-0.088,0.05);
+  mesh(new THREE.PlaneGeometry(w*2,h*2.1),addM(glowTex,0.75),g,0,0,0.062).renderOrder=3;
+  g.updateMatrixWorld(true);
+  const sill=g.localToWorld(new THREE.Vector3(0,-h/2-0.088,0.05)), c=Math.abs(Math.cos(ry));
+  boxSolid(sill.x,sill.y,sill.z,c>0.5?w/2+0.1:0.05,0.018,c>0.5?0.05:w/2+0.1,0,{body:false,stand:false,ledge:true});
+  // sunlight on the floor
+  const dir=new THREE.Vector3(0,0,1).applyQuaternion(g.quaternion).multiplyScalar(reach); dir.y=-1;
+  const far=[[-w/2,h/2],[w/2,h/2],[w/2,-h/2],[-w/2,-h/2]].map(([px,py])=>{ const p=g.localToWorld(new THREE.Vector3(px,py,0.02)); return p.addScaledVector(dir,p.y-0.004); });
+  const patch=new THREE.BufferGeometry(); patch.setAttribute('position',new THREE.Float32BufferAttribute(far.flatMap(p=>[p.x,0.004,p.z]),3));
+  patch.setAttribute('uv',new THREE.Float32BufferAttribute([0,1,1,1,1,0,0,0],2)); patch.setIndex([0,2,1,0,3,2]);
+  mesh(patch,addM(patchTex),scene).renderOrder=2;
+}
+windowAt(ROOM.x0+0.035,0.9,0.22,Math.PI/2,0.6,0.46,1.25);
+windowAt(0.66,0.92,ROOM.z0+0.035,0,0.52,0.4,0.75);
+windowAt(-0.62,0.9,ROOM.z1-0.035,Math.PI,0.48,0.4,0.9);
+/* soft shadows where things touch the floor */
+const shadeTex=canvasTex(128,(g,s)=>{ g.clearRect(0,0,s,s); g.filter='blur(14px)'; g.fillStyle='rgba(28,10,20,.62)'; g.beginPath(); g.roundRect(26,26,s-52,s-52,18); g.fill(); g.filter='none'; });
+const shade=(x,z,w,d,ry=0,y=0.006)=>{ const m=mesh(new THREE.PlaneGeometry(w*1.65,d*1.65).rotateX(-Math.PI/2),new THREE.MeshBasicMaterial({map:shadeTex,transparent:true,depthWrite:false}),scene,x,y,z); m.rotation.y=ry; m.renderOrder=1; return m; };
+const boxShade=shade(BOX.x,BOX.z,BOX.w,BOX.d,BOX.yaw); shade(-1.55,-0.35,0.42,0.42); shade(-1.52,0.98,0.38,0.38,0.15); shade(-1.1,1.14,0.26,0.26,0.5);
+for(const x of [0.09,-1.25]) shade(x,-1.045,0.14,0.14);
+for(const x of [-0.52,-0.15]) shade(x,-0.955,0.09,0.09);
+for(const x of [0.68,1.7]) for(const z of [-1.73,-1.41]) shade(x,z,0.11,0.11);
+
+/* ---------- things that react to your paws ---------- */
+/* thin cobwebs in the corners: swipe through them and they tear */
+function webTex(){
+  return canvasTex(512,(g,s)=>{
+    g.clearRect(0,0,s,s); g.lineCap='round';
+    const rays=[]; for(let i=0;i<=7;i++){ const a=i/7*Math.PI/2+(i&&i<7?(rnd()-0.5)*0.09:0), L=s*(0.75+rnd()*0.22); rays.push([Math.cos(a),Math.sin(a),L]);
+      const gr=g.createLinearGradient(0,0,Math.cos(a)*L,Math.sin(a)*L); gr.addColorStop(0,'rgba(250,246,238,1)'); gr.addColorStop(1,'rgba(250,246,238,.45)');
+      g.strokeStyle=gr; g.lineWidth=3.4; g.beginPath(); g.moveTo(2,2); g.lineTo(Math.cos(a)*L,Math.sin(a)*L); g.stroke(); }
+    g.lineWidth=2.6;
+    for(let r=44;r<s*0.72;r+=24+rnd()*20) for(let i=0;i<7;i++){ if(rnd()<0.14) continue; const [ax,ay]=rays[i],[bx,by]=rays[i+1], k=r*(0.93+rnd()*0.14);
+      g.strokeStyle=`rgba(250,246,238,${0.9-r/s*0.55})`; g.beginPath(); g.moveTo(ax*r,ay*r); g.quadraticCurveTo((ax+bx)*k*0.4,(ay+by)*k*0.4,bx*k,by*k); g.stroke(); }
+    const gr=g.createRadialGradient(0,0,0,0,0,s*0.45); gr.addColorStop(0,'rgba(240,236,226,.32)'); gr.addColorStop(1,'rgba(240,236,226,0)'); g.fillStyle=gr; g.fillRect(0,0,s,s);
+  });
+}
+const webs=[];
+function web(corner,a,b){                     // a corner and the two directions it stretches along
+  const C=new THREE.Vector3(...corner), A=new THREE.Vector3(...a), B=new THREE.Vector3(...b), g=new THREE.BufferGeometry();
+  const mid=C.clone().addScaledVector(A,0.34).addScaledVector(B,0.34);
+  const pts=[C,C.clone().add(A),C.clone().add(A).add(B),C.clone().add(B)].map(p=>p.clone().sub(mid));
+  g.setAttribute('position',new THREE.Float32BufferAttribute(pts.flatMap(p=>[p.x,p.y,p.z]),3));
+  g.setAttribute('uv',new THREE.Float32BufferAttribute([0,1,1,1,1,0,0,0],2)); g.setIndex([0,1,2,0,2,3]);
+  const m=new THREE.Mesh(g,new THREE.MeshBasicMaterial({map:webTex(),transparent:true,depthWrite:false,side:THREE.DoubleSide,opacity:0.9}));
+  m.position.copy(mid); m.renderOrder=4; scene.add(m); webs.push({m,size:Math.min(A.length(),B.length()),torn:0,shake:0});
+}
+web([ROOM.x0+0.08,ROOM.h-0.06,ROOM.z0+0.09],[0.42,0,0],[0,-0.42,0]);
+web([ROOM.x1-0.08,ROOM.h-0.06,ROOM.z0+0.09],[-0.46,0,0],[0,-0.46,0]);
+web([0.045,LOFT-0.12,-1.05],[-0.28,0,0],[0,-0.28,0]);
+web([ROOM.x1-0.08,ROOM.h-0.06,ROOM.z1-0.12],[-0.4,0,-0.2],[0,-0.42,0]);
+
+/* hanging things that swing when bumped */
+const swingers=[];
+function swinger(x,y,z,len,obj,r,sound){
+  const anchor=new THREE.Vector3(x,y,z), m=anchor.clone(); m.y-=len; scene.add(obj);
+  const s={anchor,len,m,prev:m.clone(),obj,r,sound,hit:0}; swingers.push(s); return s;
+}
+const iron=toon(0x6d7486), cordM=flat(0x1d1712);
+const bulbObj=new THREE.Group();
+mesh(new THREE.CylinderGeometry(0.0035,0.0035,0.55,6),cordM,bulbObj,0,0.3,0);
+mesh(new THREE.CylinderGeometry(0.022,0.026,0.04,18),iron,bulbObj,0,0.025,0,0.004);
+const bulbGlass=mesh(new THREE.SphereGeometry(0.038,24,18),flat(0xfff0c0),bulbObj,0,-0.024,0,0.0025);
+const haloTex=canvasTex(128,g=>{ const r=g.createRadialGradient(64,64,6,64,64,63); r.addColorStop(0,'rgba(255,214,130,.75)'); r.addColorStop(0.4,'rgba(255,180,80,.22)'); r.addColorStop(1,'rgba(255,170,70,0)'); g.fillStyle=r; g.fillRect(0,0,128,128); });
+const halo=new THREE.Sprite(new THREE.SpriteMaterial({map:haloTex,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending})); halo.scale.setScalar(0.46); halo.position.y=-0.024; bulbObj.add(halo);
+const bulbLight=new THREE.PointLight(0xffc878,0.35,3.0,1.4); bulbLight.position.y=-0.03; bulbObj.add(bulbLight);
+const chain=new THREE.Group(); chain.position.set(0.024,0.01,0); bulbObj.add(chain);
+const CORD=0.41, beads=[], brass=toon(0xc9a04a);
+for(let i=0;i<28;i++) beads.push(mesh(new THREE.SphereGeometry(0.005,8,6),brass,chain,0,-(i+0.5)/28*CORD,0));
+const knob=mesh(new THREE.SphereGeometry(0.024,18,14),toon(0xd9433a),chain,0,-CORD,0,0.0035);
+const bulb=swinger(-0.3,ROOM.h-0.04,-0.4,0.55,bulbObj,0.06,'bulb');
+let lampOn=true;
+function toggleLamp(){
+  lampOn=!lampOn; bulbLight.intensity=lampOn?0.35:0; halo.visible=lampOn; bulbGlass.material.color.set(lampOn?0xfff0c0:0x8a8272); sfx.click();
+  for(const g of lit){ g.attributes.color.array.set(lampOn?g.userData.on:g.userData.off); g.attributes.color.needsUpdate=true; }
+}
+const bucketObj=new THREE.Group();
+{ const m=toon(0x98a6b8); m.side=THREE.DoubleSide;
+  mesh(new THREE.CylinderGeometry(0.095,0.075,0.14,28,1,true),m,bucketObj,0,-0.07,0); mesh(new THREE.CircleGeometry(0.075,24).rotateX(-Math.PI/2),m,bucketObj,0,-0.139,0);
+  mesh(new THREE.TorusGeometry(0.095,0.007,10,32).rotateX(Math.PI/2),iron,bucketObj,0,0,0,0.003);
+  mesh(new THREE.TorusGeometry(0.077,0.005,8,32).rotateX(Math.PI/2),iron,bucketObj,0,-0.138,0,0.003);
+  mesh(new THREE.TorusGeometry(0.095,0.004,8,24,Math.PI),iron,bucketObj,0,0,0,0.002);
+  mesh(new THREE.CylinderGeometry(0.003,0.003,0.5,6),cordM,bucketObj,0,0.34,0); }
+swinger(1.35,ROOM.h-0.04,0.55,0.68,bucketObj,0.11,'bucket');
+
+/* the door: it's never opening */
+const door=new THREE.Group(); door.position.set(0.55,0,ROOM.z1-0.038); scene.add(door);
+for(let i=0;i<4;i++) woodMesh(0.172,1.19,0.035,i%2?0x5d8a5c:0x689464,door,-0.2625+i*0.175,0.6,0,{ink:0.003});
+for(const y of [0.2,0.98]) woodMesh(0.72,0.09,0.024,0x4c7450,door,0,y,-0.031);
+woodMesh(0.92,0.09,0.02,0x4c7450,door,0,0.59,-0.03,{rz:0.84});
+for(const x of [-0.39,0.39]) woodMesh(0.07,1.27,0.05,0x74452e,door,x,0.63,-0.005);
+woodMesh(0.85,0.08,0.05,0x74452e,door,0,1.27,-0.005);
+for(const y of [0.2,0.98]){ mesh(new THREE.BoxGeometry(0.2,0.03,0.008),iron,door,0.25,y,-0.046,0.003); for(const x of [0.18,0.27]) mesh(new THREE.SphereGeometry(0.007,8,6),iron,door,x,y,-0.052,0.002); }
+const doorKnob=mesh(new THREE.TorusGeometry(0.032,0.008,12,24),toon(0xffc23c),door,-0.24,0.56,-0.062,0.0035);
+let doorShake=0;
+
+/* the stash box: heave the lid up and put things inside */
+const stash=new THREE.Group(); stash.position.set(BOX.x,0,BOX.z); stash.rotation.y=BOX.yaw; scene.add(stash); stash.updateMatrixWorld(true);
+const TEAL=[0x478f88,0x4f9a90], gold=toon(0xffc23c);
+const boxParts=[];
+function boxWall(w,h,d,x,y,z,boards){
+  for(let i=0;i<boards;i++) woodMesh(w,h/boards-(boards>1?0.004:0),d,TEAL[i%2],stash,x,y-h/2+h/boards*(i+0.5),z,{ink:0.004,bevel:0.008,wob:0,wear:1.5});
+  const c=Math.cos(BOX.yaw), s=Math.sin(BOX.yaw);
+  boxParts.push({o:boxSolid(BOX.x+c*x+s*z,y,BOX.z-s*x+c*z,w/2,h/2,d/2,BOX.yaw,{grip:true}),x,y,z});
+}
+{ const {w,d,h,t}=BOX;
+  boxWall(w,t,d,0,t/2,0,1); boxWall(w,h,t,0,h/2,-d/2+t/2,2); boxWall(w,h,t,0,h/2,d/2-t/2,2); boxWall(t,h,d-2*t,-w/2+t/2,h/2,0,2); boxWall(t,h,d-2*t,w/2-t/2,h/2,0,2);
+  for(const x of [-1,1]) for(const z of [-1,1]){ const post=woodMesh(0.048,h+0.008,0.048,0x6b7182,stash,x*(w/2-0.018),h/2+0.002,z*(d/2-0.018),{strip:7,wob:0,bevel:0.008});
+    for(const y of [-0.1,0.1]) mesh(new THREE.SphereGeometry(0.008,8,6),toon(0xaab2c2),post,0,y,z*0.026,0.002); }
+  const c=document.createElement('canvas'); c.width=512; c.height=180; const g=c.getContext('2d');
+  g.font='900 118px system-ui,Arial'; g.textAlign='center'; g.lineJoin='round'; g.lineWidth=18; g.strokeStyle='#1c0f14'; g.strokeText('STASH',256,130); g.fillStyle='#f4e2b4'; g.fillText('STASH',256,130);
+  const tx=new THREE.CanvasTexture(c); tx.colorSpace=THREE.SRGBColorSpace; tx.anisotropy=8;
+  mesh(new THREE.PlaneGeometry(0.31,0.11),new THREE.MeshBasicMaterial({map:tx,transparent:true,color:0xe8ddd0}),stash,0,h*0.5,d/2+0.006); }
+const stashLid=new THREE.Group(); stashLid.position.set(0,BOX.h,-BOX.d/2); stash.add(stashLid);
+for(let i=0;i<3;i++) woodMesh(BOX.w+0.03,0.04,(BOX.d+0.012)/3-0.004,TEAL[i%2],stashLid,0,0.021,(BOX.d+0.012)/3*(i+0.5)-0.003,{ink:0.004,bevel:0.009,wob:0,wear:1.5});
+for(const x of [-0.2,0.2]) woodMesh(0.045,0.05,BOX.d+0.026,0x6b7182,stashLid,x,0.021,BOX.d/2+0.003,{strip:7,wob:0,bevel:0.008});
+const lidHandle=mesh(new THREE.TorusGeometry(0.047,0.012,12,28,Math.PI),gold,stashLid,0,0.018,BOX.d+0.014,0.004); lidHandle.rotation.x=Math.PI/2;
+const lidState={a:0,v:0,hand:null,off:0};
+const lidSolid=boxSolid(BOX.x,BOX.h+0.02,BOX.z,BOX.w/2,0.022,BOX.d/2,BOX.yaw);
+const handleAt=out=>{ stash.updateMatrixWorld(true); return stashLid.localToWorld(out.set(0,0.02,BOX.d+0.02)); };
+const lidAngle=w=>{ const p=stash.worldToLocal(w.clone()); return Math.atan2(p.y-BOX.h, p.z+BOX.d/2); };
+
+/* ---- small things that make it home ---- */
+// a round shape with its ink line, glued into the room like the boards are
+function prop(make,color,m,ink=0.004){
+  bake(tinted(make(0),color),m);
+  if(ink){ const h=make(ink); h.deleteAttribute('uv'); h.deleteAttribute('normal'); lines.push((h.index?h.toNonIndexed():h).applyMatrix4(m)); }
+}
+const tube=(rt,rb,h,n=20)=>i=>new THREE.CylinderGeometry(rt+i,rb+i,h+i*2,n);
+const hoop=(r,t,flatten=1)=>i=>new THREE.TorusGeometry(r,t+i,10,32).rotateX(Math.PI/2).scale(1,flatten,1);
+const blob=(r,sx,sy,sz)=>i=>new THREE.SphereGeometry(1,24,16).scale(r*sx+i,r*sy+i,r*sz+i);
+
+// a little bed under the loft: stuffed sack mattress, pillow and a folded blanket
+{ const soft=(w,h,d,x,y,z,tint,ry=0,bevel=0.03,ink=0.004)=>plank(w,h,d,x,y,z,{ry,tint,strip:7,bevel,ink,wear:1.08});
+  soft(0.58,0.07,0.4,-1.43,0.036,-1.47,0xc4a272,0.08,0.033);
+  soft(0.15,0.065,0.3,-1.615,0.098,-1.485,0xefe4cc,0.16,0.031);
+  soft(0.34,0.035,0.43,-1.3,0.08,-1.458,0xa8503f,0.05,0.016);
+  soft(0.065,0.04,0.438,-1.445,0.084,-1.47,0xd9926a,0.05,0.016,0.003);
+  for(const x of [-1.25,-1.18]) soft(0.022,0.006,0.432,x,0.0985,-1.455+(x+1.25)*-0.05,0xe8d3a6,0.05,0.002,0);
+  boxSolid(-1.43,0.05,-1.47,0.29,0.05,0.2,0.08,{body:false,stand:false,grip:false,ledge:true}); }
+
+// a mug and a candle holder on the workbench
+prop(tube(0.04,0.036,0.085),0x8fa4b8,mat4(0.92,0.502,-1.52));
+prop(tube(0.031,0.031,0.004),0x3a2218,mat4(0.92,0.546,-1.52),0);
+prop(i=>new THREE.TorusGeometry(0.026,0.007+i,8,20),0x8fa4b8,mat4(0.965,0.502,-1.52),0.003);
+prop(tube(0.055,0.06,0.014),0x767c8c,mat4(1.46,0.465,-1.6));
+prop(tube(0.022,0.024,0.085),0xf0e2c4,mat4(1.46,0.514,-1.6));
+prop(tube(0.0025,0.0025,0.016,6),0x2a1a14,mat4(1.46,0.563,-1.6),0);
+// two jars of odds and ends on the wall shelf
+for(const [z,r,h,c] of [[-0.72,0.055,0.12,0x86b3a6],[-0.56,0.045,0.09,0xd6a24e]]){
+  const y=0.743+h/2; prop(tube(r,r,h),c,mat4(1.68,y,z)); prop(tube(r*0.78,r*0.78,0.022),0x9c6b42,mat4(1.68,y+h/2+0.011,z));
+  prop(tube(r+0.001,r+0.001,h*0.32),0xead9b4,mat4(1.68,y-h*0.06,z),0);
+}
+// a broom leaning in the corner
+{ const lean=-0.17;
+  prop(tube(0.012,0.012,0.95,10),0xc99a62,mat4(1.66,0.6,1.17,0,0,lean));
+  prop(tube(0.028,0.075,0.17,14),0xd6b055,mat4(1.565,0.09,1.17,0,0,lean));
+  prop(hoop(0.04,0.008),0x9a4a3c,mat4(1.578,0.135,1.17,0,0,lean),0.003); }
+// a coil of rope on a peg
+prop(tube(0.014,0.014,0.09,10),0x6b422f,mat4(ROOM.x0+0.07,0.98,-0.72,0,0,Math.PI/2));
+for(let i=0;i<3;i++) prop(i2=>new THREE.TorusGeometry(0.1-i*0.008,0.012+i2,8,36),0xc7a46c,mat4(ROOM.x0+0.065+i*0.018,0.88,-0.72+i*0.006,0,Math.PI/2,0),0.003);
+
+// a braided rag rug
+const rugTex=canvasTex(512,(g,w)=>{
+  const c=w/2, cols=['#8e4a3c','#b98a55','#6f7b63','#cdb78e','#7a4a52','#a2603f'];
+  g.fillStyle='#2a161c'; g.beginPath(); g.arc(c,c,c-1,0,7); g.fill();
+  for(let i=0,r=c-8;r>6;i++,r-=21){
+    g.fillStyle='#3a1f22'; g.beginPath(); g.arc(c,c,r,0,7); g.fill();
+    const mid=Math.max(r-10.5,0), n=Math.max(5,Math.round(mid*6.283/27));
+    for(let k=0;k<n;k++){ const a=(k+i*0.5)/n*Math.PI*2;            // one twist of the braid
+      g.save(); g.translate(c+Math.cos(a)*mid,c+Math.sin(a)*mid); g.rotate(a+Math.PI/2+0.45);
+      g.fillStyle=cols[[0,0,1,2,3,0,4,5,1,2,3,0][i%12]]; g.beginPath(); g.ellipse(0,0,17,8.5,0,0,7); g.fill();
+      g.fillStyle='rgba(255,235,205,.16)'; g.beginPath(); g.ellipse(-2,-2.5,10,3.5,0,0,7); g.fill(); g.restore(); }
   }
 });
-grassTex.repeat.set(30,30);
-mesh(new THREE.CircleGeometry(60,48).rotateX(-Math.PI/2), toon(0xffffff,grassTex), scene);
+{ const g=new THREE.RingGeometry(0.0001,1,56,12).rotateX(-Math.PI/2).scale(0.6,1,0.37).toNonIndexed();
+  g.setAttribute('tint',new THREE.BufferAttribute(new Float32Array(g.attributes.position.count*3).fill(0.9),3));
+  const m=new THREE.Mesh(g,new THREE.MeshBasicMaterial({map:rugTex,vertexColors:true,alphaTest:0.5}));
+  m.position.set(-0.32,0.0028,0.22); m.rotation.y=0.16; scene.add(m); m.updateMatrixWorld(true); paint(g,m.matrixWorld); lit.push(g); }
 
-const shadowTex = canvasTex(64,(g)=>{
-  const r=g.createRadialGradient(32,32,4,32,32,32);
-  r.addColorStop(0,'rgba(20,10,40,.5)'); r.addColorStop(1,'rgba(20,10,40,0)');
-  g.fillStyle=r; g.fillRect(0,0,64,64);
-});
-const shadowMat = new THREE.MeshBasicMaterial({map:shadowTex, transparent:true, depthWrite:false});
-const shadow=(x,z,r)=>mesh(new THREE.PlaneGeometry(r*2,r*2).rotateX(-Math.PI/2),shadowMat,scene,x,0.01,z);
+// a ticking clock that shows your real time
+const clockAt=new THREE.Vector3(ROOM.x0+0.075,1.06,0.92);
+prop(tube(0.125,0.125,0.05,36),0x8a5636,mat4(clockAt.x-0.02,clockAt.y,clockAt.z,0,0,Math.PI/2));
+prop(i=>new THREE.BoxGeometry(0.035+i*2,0.19+i*2,0.09+i*2),0x74452e,mat4(clockAt.x-0.028,clockAt.y-0.19,clockAt.z));
+const clockFace=new THREE.Group(); clockFace.position.copy(clockAt); clockFace.position.x+=0.008; clockFace.rotation.y=Math.PI/2; scene.add(clockFace);
+const faceTex=canvasTex(256,(g,w)=>{ const c=w/2; g.clearRect(0,0,w,w); g.fillStyle='#f3e6c6'; g.beginPath(); g.arc(c,c,c-8,0,7); g.fill(); g.lineWidth=12; g.strokeStyle='#2a161c'; g.stroke();
+  for(let i=0;i<12;i++){ const a=i/12*Math.PI*2, r=i%3?92:82; g.lineWidth=i%3?6:11; g.lineCap='round'; g.beginPath(); g.moveTo(c+Math.sin(a)*r,c-Math.cos(a)*r); g.lineTo(c+Math.sin(a)*104,c-Math.cos(a)*104); g.stroke(); } });
+mesh(new THREE.CircleGeometry(0.105,40),new THREE.MeshBasicMaterial({map:faceTex,transparent:true,color:0xd8ccbc}),clockFace,0,0,0);
+const inkFlat=new THREE.MeshBasicMaterial({color:0x2a161c});
+const clockHand=(len,wide,z)=>{ const p=new THREE.Group(); p.position.z=z; clockFace.add(p); mesh(new THREE.BoxGeometry(wide,len,0.003),inkFlat,p,0,len*0.4,0); return p; };
+const hourHand=clockHand(0.055,0.011,0.004), minHand=clockHand(0.085,0.007,0.008);
+mesh(new THREE.SphereGeometry(0.01,10,8),toon(0xd9433a),clockFace,0,0,0.012);
+const pendulum=new THREE.Group(); pendulum.position.set(-0.004,-0.13,0); clockFace.add(pendulum);
+mesh(new THREE.BoxGeometry(0.008,0.14,0.004),inkFlat,pendulum,0,-0.07,0.004);
+mesh(new THREE.CylinderGeometry(0.03,0.03,0.008,24).rotateX(Math.PI/2),toon(0xffc23c),pendulum,0,-0.145,0.006,0.003);
 
-/* solid shapes: you can stand on, push off and climb all of these */
-const solids=[];
-const boxSolid=(x,y,z,hx,hy,hz,yaw)=>solids.push({kind:'box',x,y,z,hx,hy,hz,cos:Math.cos(yaw),sin:Math.sin(yaw),reach:Math.hypot(hx,hz)});
-const canSolid=(x,z,rad,top)=>solids.push({kind:'can',x,z,rad,top,reach:rad});
-const barSolid=(a,b,rad)=>solids.push({kind:'bar',a,b,rad,x:(a.x+b.x)/2,z:(a.z+b.z)/2,reach:Math.hypot(a.x-b.x,a.z-b.z)/2+rad});
-const ballSolid=(x,y,z,rad)=>barSolid(new THREE.Vector3(x,y,z),new THREE.Vector3(x,y,z),rad);
+/* sunbeams with dust drifting in them */
+const beamTex=canvasTex(128,(g,w)=>{ g.fillStyle='#000'; g.fillRect(0,0,w,w); const gr=g.createLinearGradient(0,0,0,w); gr.addColorStop(0,'#3a2a14'); gr.addColorStop(1,'#000'); g.filter='blur(7px)'; g.fillStyle=gr; g.fillRect(14,-10,w-28,w+20); g.filter='none'; });
+const motes=[];
+{ const pos=[], uv=[], inward=new THREE.Vector3();
+  for(const [at,dir,w,h,reach,n] of [[[ROOM.x0+0.05,0.9,0.22],[1,0,0],0.6,0.46,1.25,45],[[-0.62,0.9,ROOM.z1-0.05],[0,0,-1],0.48,0.4,0.9,20]]){
+    const c=new THREE.Vector3(...at); inward.set(...dir);
+    const side=new THREE.Vector3(inward.z,0,-inward.x);
+    const win=(u,v)=>c.clone().addScaledVector(side,(u-0.5)*w).add(new THREE.Vector3(0,(v-0.5)*h,0));
+    const floor=(u,v)=>{ const p=win(u,v); const y=p.y; return p.addScaledVector(inward,reach*y).setY(0.01); };
+    for(const v of [0,1]){
+      const q=[[win(0,v),0,1],[win(1,v),1,1],[floor(1,v),1,0],[floor(0,v),0,0]];
+      for(const i of [0,1,2,0,2,3]){ pos.push(q[i][0].x,q[i][0].y,q[i][0].z); uv.push(q[i][1],q[i][2]); }
+    }
+    for(let i=0;i<n;i++){ const u=rnd(), v=rnd(); motes.push({home:win(u,v).lerp(floor(u,v),0.06+rnd()*0.86), ph:rnd()*40}); }
+  }
+  const g=new THREE.BufferGeometry(); g.setAttribute('position',new THREE.Float32BufferAttribute(pos,3)); g.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
+  mesh(g,addM(beamTex,0.55),scene).renderOrder=5; }
+const moteGeo=new THREE.BufferGeometry(); moteGeo.setAttribute('position',new THREE.BufferAttribute(new Float32Array(motes.length*3),3));
+const moteTex=canvasTex(32,g=>{ const r=g.createRadialGradient(16,16,1,16,16,15); r.addColorStop(0,'rgba(255,240,200,1)'); r.addColorStop(1,'rgba(255,220,150,0)'); g.fillStyle=r; g.fillRect(0,0,32,32); });
+const moteCloud=new THREE.Points(moteGeo,new THREE.PointsMaterial({map:moteTex,size:0.008,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending,opacity:0.65,toneMapped:false}));
+moteCloud.frustumCulled=false; moteCloud.renderOrder=6; scene.add(moteCloud);
 
-const trunkM=toon(0x9a6038), leafM=[toon(0x3fae5a),toon(0x58c24e),toon(0x2f9a63)];
-const leafGeo=new THREE.IcosahedronGeometry(1,2);
-function tree(x,z){
-  const s=0.85+rnd()*0.5;
-  mesh(new THREE.CylinderGeometry(0.18*s,0.3*s,2*s,10),trunkM,scene,x,s,z,0.025);
-  const m=leafM[(rnd()*3)|0];
-  [[0,2.6,0,1.1],[0.7,2.2,0.2,0.7],[-0.7,2.3,-0.2,0.75],[0.1,3.4,0,0.75]].forEach(([a,b,c,r])=>{
-    mesh(leafGeo,m,scene,x+a*s,b*s,z+c*s,0.03).scale.setScalar(r*s);
-    ballSolid(x+a*s,b*s,z+c*s,r*s*0.95);
-  });
-  shadow(x,z,1.6*s); canSolid(x,z,0.25*s,2*s);
-}
-const canM=toon(0x9fb4c7), lidM=toon(0x7d93aa);
-function trashCan(x,z){
-  const shell=new THREE.CylinderGeometry(0.3,0.26,0.75,24,1,true);
-  const side=canM.clone(); side.side=THREE.DoubleSide;
-  mesh(shell,side,scene,x,0.375,z).add(new THREE.Mesh(shell,inkMat(0.015)));
-  for(const y of [0.18,0.55,0.748]) mesh(new THREE.TorusGeometry(y>0.7?0.3:0.29,0.018,8,28).rotateX(Math.PI/2),lidM,scene,x,y,z);
-  mesh(new THREE.CircleGeometry(0.29,24).rotateX(-Math.PI/2),toon(0x4a4038),scene,x,0.615,z);
-  for(let i=0;i<9;i++) mesh(new THREE.IcosahedronGeometry(0.045,0),toon([0xd9d2c4,0x8a7a5c,0x6f8f5a][i%3]),scene,x+Math.cos(i*2.4)*0.19,0.615,z+Math.sin(i*2.4)*0.19,0.004);
-  shadow(x,z,0.55); canSolid(x,z,0.31,0.62);
-}
-const crateM=toon(0xd9984a), slatM=toon(0xb5742f);
-function crate(x,z,s,rot){
-  const g=new THREE.Group(); g.position.set(x,s/2,z); g.rotation.y=rot; scene.add(g);
-  mesh(new THREE.BoxGeometry(s,s,s),crateM,g);
-  g.add(new THREE.LineSegments(new THREE.EdgesGeometry(g.children[0].geometry),new THREE.LineBasicMaterial({color:inkColor})));
-  for(const y of [-0.38,0.38]) mesh(new THREE.BoxGeometry(s*1.05,s*0.14,s*1.05),slatM,g,0,y*s,0,0.01);
-  shadow(x,z,s*0.95); boxSolid(x,s/2,z,s*0.52,s/2,s*0.52,rot);
-}
-trashCan(-1.1,-2.2); trashCan(-1.85,-2.0); trashCan(6,4);
-crate(1.5,-2.6,0.7,0.4); crate(2.2,-2.3,0.45,-0.3); crate(-5,3,0.9,0.8);
-// climbing spots: crate stairs, a fallen log and some boulders
-crate(-2.6,-3.4,0.3,0); crate(-3.05,-3.4,0.6,0); crate(-3.82,-3.4,0.9,0);
-{ const a=new THREE.Vector3(2.4,0.22,0.3), b=new THREE.Vector3(4.3,0.22,-0.9), d=b.clone().sub(a), len=d.length();
-  const g=new THREE.Group(); g.position.copy(a).addScaledVector(d,0.5); g.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d.normalize()); scene.add(g);
-  mesh(new THREE.CylinderGeometry(0.22,0.22,len,20),trunkM,g,0,0,0,0.012);
-  for(const e of [-1,1]) mesh(new THREE.CylinderGeometry(0.19,0.19,0.02,20),toon(0xe0b27a),g,0,e*(len/2+0.005),0,0.008);
-  barSolid(a,b,0.22); shadow(g.position.x,g.position.z,1.0); }
-const rockM=toon(0x9a97ad);
-for(const [x,y,z,r] of [[-2.2,0.05,0.9,0.42],[-3.1,0.25,1.6,0.6],[0.9,0.0,-4.6,0.5],[3.4,0.3,-4.2,0.75]]){
-  mesh(new THREE.IcosahedronGeometry(r,2),rockM,scene,x,y,z,0.015); ballSolid(x,y,z,r*0.98); shadow(x,z,r*1.5);
-}
-for(let i=0;i<22;i++){ const a=i/22*Math.PI*2, r=9+rnd()*10; tree(Math.cos(a)*r, Math.sin(a)*r); }
+/* the candle: swat the flame out, grab the wick to light it again */
+const candle={lit:true, at:new THREE.Vector3(1.46,0.59,-1.6)};
+const flame=new THREE.Group(); flame.position.set(1.46,0.572,-1.6); scene.add(flame);
+mesh(new THREE.SphereGeometry(0.014,16,12),flat(0xffb02e),flame,0,0.016,0,0.002).scale.set(0.85,1.7,0.85);
+mesh(new THREE.SphereGeometry(0.007,12,10),flat(0xfff6c8),flame,0,0.01,0.009).scale.set(0.8,1.5,0.8);
+const candleGlow=new THREE.Sprite(new THREE.SpriteMaterial({map:haloTex,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending})); candleGlow.position.set(1.46,0.595,-1.6); scene.add(candleGlow);
 
-const fenceM=toon(0xf0c27a), R=22;
-const picket=new THREE.BoxGeometry(0.34,1.3,0.08);
-const fence=new THREE.InstancedMesh(picket,fenceM,300), o=new THREE.Object3D();
-for(let i=0;i<300;i++){
-  const a=i/300*Math.PI*2;
-  o.position.set(Math.cos(a)*R,0.65+(i%2)*0.05,Math.sin(a)*R); o.rotation.y=-a+Math.PI/2; o.updateMatrix();
-  fence.setMatrixAt(i,o.matrix);
-}
-scene.add(fence);
-const tuft=new THREE.InstancedMesh(new THREE.ConeGeometry(0.035,0.16,5).translate(0,0.08,0),toon(0x55b23c),1800);
-for(let i=0;i<1800;i++){
-  const a=rnd()*7, r=Math.sqrt(rnd())*R;
-  o.position.set(Math.cos(a)*r,0,Math.sin(a)*r); o.rotation.set((rnd()-.5)*.5,rnd()*6,(rnd()-.5)*.5);
-  o.scale.setScalar(0.6+rnd()); o.updateMatrix(); tuft.setMatrixAt(i,o.matrix);
-}
-scene.add(tuft);
-const petal=[toon(0xffffff),toon(0xffd23f),toon(0xff7bac)];
-for(let i=0;i<110;i++){
-  const a=rnd()*7, r=1+Math.sqrt(rnd())*18;
-  mesh(ball,petal[i%3],scene,Math.cos(a)*r,0.07,Math.sin(a)*r).scale.set(0.055,0.03,0.055);
-}
+{ const all=glue(wood); lit.push(all); scene.add(new THREE.Mesh(all,woodM)); scene.add(new THREE.Mesh(glue(lines),lineM)); wood.length=lines.length=0; }
 
 /* ---------- basics ---------- */
 let eye=0.6;                       // raccoon eye height above the ground, in metres
 let floorLocal=0, headReal=1.6, ready=0, time=0;
+let frameDt=0.016;
 const base=V(), vel=V();           // where your body is, without the wobble
 const pA=V(), pB=V(), pC=V(), pD=V(), qA=new THREE.Quaternion(), qB=new THREE.Quaternion(), mA=new THREE.Matrix4();
 const clamp=THREE.MathUtils.clamp, lerp=THREE.MathUtils.lerp, ease=(dt,k)=>1-Math.exp(-dt*k);
@@ -577,6 +975,7 @@ function pushOut(p,r){
   let touched=false;
   if(p.y<r){ p.y=r; touched=true; }
   for(const o of solids){
+    if(o.off) continue;
     const dx=p.x-o.x, dz=p.z-o.z, far=o.reach+r;
     if(dx*dx+dz*dz>far*far) continue;
     if(o.kind==='box'){
@@ -609,7 +1008,10 @@ function pushOut(p,r){
       p.addScaledVector(pD,(o.rad+r-d)/d); touched=true;
     }
   }
-  const h=Math.hypot(p.x,p.z); if(h>R-r){ p.x*=(R-r)/h; p.z*=(R-r)/h; touched=true; }
+  // the shed itself: walls and roof
+  if(p.x<ROOM.x0+r){ p.x=ROOM.x0+r; touched=true; } else if(p.x>ROOM.x1-r){ p.x=ROOM.x1-r; touched=true; }
+  if(p.z<ROOM.z0+r){ p.z=ROOM.z0+r; touched=true; } else if(p.z>ROOM.z1-r){ p.z=ROOM.z1-r; touched=true; }
+  if(p.y>roofY(p.x)-r){ p.y=roofY(p.x)-r; touched=true; }
   return touched;
 }
 
@@ -652,6 +1054,17 @@ const sfx={
   rustle:()=>{ hiss(0.14,2400,{gain:0.1,to:900}); hiss(0.1,900,{gain:0.1,delay:0.07}); },
   rattle:p=>{ hiss(0.05,1600+Math.random()*1500,{gain:0.09*p+0.02}); tone(190+Math.random()*160,0.05,{gain:0.05*p}); },
   squeak:()=>{ tone(1100,0.09,{type:'triangle',to:1900,gain:0.12}); tone(1700,0.12,{type:'triangle',to:900,gain:0.1,delay:0.09}); },
+  wood:()=>{ tone(210,0.07,{to:120,gain:0.13,type:'triangle'}); hiss(0.05,900,{gain:0.1}); },
+  knock:p=>{ tone(175,0.11,{to:95,gain:0.24*p,type:'triangle'}); hiss(0.04,1300,{gain:0.14*p}); },
+  slam:p=>{ tone(110,0.24,{to:50,gain:0.3*p}); tone(240,0.1,{type:'triangle',to:150,gain:0.12*p}); hiss(0.14,700,{gain:0.2*p}); },
+  web:()=>{ hiss(0.2,6500,{gain:0.05,to:2500}); },
+  yank:()=>{ tone(2300,0.03,{type:'square',gain:0.1,to:700}); hiss(0.05,2600,{gain:0.16}); tone(300,0.22,{type:'triangle',to:520,gain:0.06,delay:0.03}); },
+  creak:()=>{ tone(120+Math.random()*60,0.22,{type:'sawtooth',to:80,gain:0.025}); },
+  chirp:()=>{ const f=2600+Math.random()*900; for(let i=0;i<2+(Math.random()*3|0);i++) tone(f,0.07,{to:f*1.35,gain:0.022,delay:i*0.13}); },
+  tock:p=>tone(950,0.018,{type:'square',gain:0.018*p,to:600}),
+  snuff:()=>hiss(0.22,1800,{gain:0.09,to:400}),
+  flare:()=>{ hiss(0.25,900,{gain:0.12,to:3200}); tone(500,0.12,{to:900,gain:0.05}); },
+  rattleDoor:()=>{ for(let i=0;i<4;i++){ tone(130+i*7,0.06,{type:'square',gain:0.07,delay:i*0.07}); hiss(0.05,800,{gain:0.14,delay:i*0.07}); } },
   deny:()=>{ tone(220,0.12,{type:'square',gain:0.08}); tone(165,0.2,{type:'square',gain:0.08,delay:0.1}); },
   alert:()=>{ tone(740,0.15,{type:'sawtooth',gain:0.09}); tone(740,0.22,{type:'sawtooth',gain:0.09,delay:0.19}); },
 };
@@ -820,21 +1233,8 @@ function cash(at,value,yaw){
   const hl=new THREE.Mesh(new THREE.BoxGeometry(0.127,0.04,0.07),new THREE.MeshBasicMaterial({color:0xffe14a,side:THREE.BackSide}));
   hl.visible=false; g.add(hl); it.glow=[hl]; return it;
 }
-function lid(at){                                    // trash can lid: grab it, throw it, make a racket
-  const g=new THREE.Group();
-  part(new THREE.CylinderGeometry(0.31,0.335,0.05,28),0x7d93aa,g,0,0,0,0.011);
-  part(new THREE.SphereGeometry(0.29,28,8,0,Math.PI*2,0,Math.PI/2),0x8ba1b8,g,0,0.02,0,0.008).scale.y=0.14;
-  part(new THREE.TorusGeometry(0.065,0.019,10,20,Math.PI),0x66788f,g,0,0.055,0,0.006);
-  return makeItem('lid',g,{at,r:0.035,reach:0.2,stash:false,noise:32,level:true,balls:[[0,0,0,0.3]]});
-}
-
-/* loot around the yard */
-apple([-0.3,0,-0.85]); sodaCan([0.32,0,-0.95]); banana([0.02,0,-1.3],0.5); pizza([-0.75,0,-1.35],0.8);
-duck([0.75,0,-1.2],2.4); watch([-0.95,0,-0.7],0.6);
-cash([0.55,0,-0.7],20,0.4); cash([-0.62,0,-0.55],10,-0.7); cash([2.2,0.45,-2.3],50,0.2); cash([1.5,0.7,-2.6],100,0.9);
-cash([-1.1,0.62,-2.2],40,0.3); donut([-1.85,0.62,-2.0]); donut([-2.6,0.3,-3.4]); gem([-2.2,0.47,0.9]);
-apple([-5,0.9,3]); gem([-3.82,0.9,-3.4]); cash([3.3,0.45,-0.27],25,1.2); cash([6,0.62,4],60,0); sodaCan([1.1,0,0.6]); banana([-1.3,0,0.4],2);
-lid([-1.1,0.755,-2.2]); lid([-1.85,0.755,-2.0]); lid([6,0.755,4]);
+/* one of each kind, only so the PawPad has pictures of them. Nothing is lying around yet */
+apple([0,0,0]); banana([0,0,0],0); sodaCan([0,0,0]); donut([0,0,0]); pizza([0,0,0],0); gem([0,0,0]); duck([0,0,0],0); watch([0,0,0],0);
 
 /* little pictures of each kind of loot, for the PawPad */
 const thumbs={};
@@ -866,6 +1266,8 @@ const thumbs={};
   }
   renderer.setRenderTarget(null); renderer.setClearColor(old,oa); rt.dispose();
 }
+for(const it of items) scene.remove(it.obj);
+items.length=0;
 
 /* one solver for heavy things that tumble: the backpack and the PawPad */
 const rd=V(), rc=V(), rr_=V(), rw=V(), rn=V(), rv=V(), rt_=V(), rx=V(), rq=new THREE.Quaternion();
@@ -1176,7 +1578,7 @@ const pad={obj:new THREE.Group(), state:'arm', holder:null, s:0, off:0, tick:0,
   vel:V(), spin:V(), com:V(), ptR:0.008, invI:900, calm:1.8, asleep:false,
   offset:V(), q:new THREE.Quaternion(), lastQ:new THREE.Quaternion(),
   page:'home', sel:-1, looking:false, wake:0, buttons:[], hover:null, ripple:null,
-  down:{}, armed:{}, hit:{}, drawn:0, shown:stats.cash, sus:0, glow:[]};
+  down:{}, armed:{}, hit:{}, near:false, blend:0, from:V(), fromQ:new THREE.Quaternion(), grabRel:V(), grabDist:0, drawn:0, shown:stats.cash, sus:0, glow:[]};
 pad.pts=[];
 for(const x of [-0.052,0.052]) for(const y of [-0.037,0.037]) for(const z of [-0.007,0.009]) pad.pts.push(new THREE.Vector3(x,y,z));
 {
@@ -1221,7 +1623,7 @@ for(const x of [-0.052,0.052]) for(const y of [-0.037,0.037]) for(const z of [-0
 /* where it sits on the arm: s = how far it has been slid toward the paw */
 const armC=V(), armT=V(), armN=V(), arm0=V();
 let armMax=0.085;
-const wristRig=V();
+const wristRig=V(), elbowRig=V();
 function armPoint(s){
   let i=44, f=0, left=Math.max(s,0);
   while(i<60){ const seg=spine[i].c.distanceTo(spine[i+1].c); if(left<seg){ f=left/seg; break; } left-=seg; i++; }
@@ -1232,12 +1634,14 @@ function armPoint(s){
 function placePad(){                       // called right after the left arm is posed
   let len=0; for(let i=44;i<60;i++) len+=spine[i].c.distanceTo(spine[i+1].c); armMax=len;
   armPoint(armMax); wristRig.copy(armC);
+  armPoint(0); arm0.copy(armC); elbowRig.copy(armC);
   if(pad.state!=='arm'&&pad.state!=='slide') return;
-  armPoint(0); arm0.copy(armC);
+  if(pad.state==='arm'&&pad.s>0){ pad.s=Math.max(0,pad.s-frameDt*0.3); if(pad.s===0){ sfx.click(); buzz('left',0.8,50); sparkle(toWorld(arm0,pB),0xffb26b,12,0.35); } }
   armPoint(pad.s);
   pC.crossVectors(armN,armT);
   toWorld(armC,pad.obj.position);
   pad.obj.quaternion.copy(rig.quaternion).multiply(qA.setFromRotationMatrix(mA.makeBasis(armT,pC,armN)));
+  if(pad.state==='arm'&&pad.blend>0){ pad.blend=Math.max(0,pad.blend-frameDt*6); pad.obj.position.lerp(pad.from,pad.blend); pad.obj.quaternion.slerp(pad.fromQ,pad.blend); }
   pad.obj.visible=arms.left.paw.visible;
 }
 
@@ -1326,7 +1730,6 @@ function drawPad(){
     g.shadowColor='#2dff88'; g.shadowBlur=14+anim.cash*26;
     label(g,'$'+pad.shown.toFixed(2),48,232,104+anim.cash*10,'#5dff9b',900);
     g.shadowBlur=0;
-    g.fillStyle='#ffd23f'; for(let i=0;i<3;i++){ g.beginPath(); g.ellipse(752,206-i*28+Math.sin(time*3+i)*3,48,17,0,0,7); g.fill(); g.strokeStyle='#8a6a00'; g.lineWidth=4; g.stroke(); }
     pad.buttons.push({id:'bag',x:298,y:274,w:262,h:160});
     card(g,24,274,262,160); card(g,298,274,262,160,anim.bag>0.05); card(g,572,274,264,160,stats.level!=='Low'&&Math.sin(time*8)>0);
     const beat=1+Math.pow(Math.max(0,Math.sin(time*6)),8)*0.25;
@@ -1418,30 +1821,31 @@ function updatePad(dt){
   if((dirty&&since>0.04) || (pad.wake>0.05&&since>0.07) || since>20){ drawPad(); pad.drawn=time; dirty=false; }
 }
 
-/* ---------- a sign so you know the controls ---------- */
-{
-  const tex=canvasTex(512,(g,s)=>{ g.fillStyle='#f4d49a'; g.fillRect(0,0,s,s); g.fillStyle='#4a2f1b'; g.textAlign='center';
-    g.font='900 50px system-ui,Arial'; g.fillText('HOW TO PLAY',s/2,82);
-    g.font='700 33px system-ui,Arial';
-    ['Left stick: walk','Right stick: turn / height','Grip: grab, throw, unzip','Reach behind: backpack','Hold bag by bottom: dump','Wrist pad: poke or slide off'].forEach((t,i)=>g.fillText(t,s/2,160+i*60)); });
-  const sign=new THREE.Group(); sign.position.set(0.3,0,-2.15); scene.add(sign);
-  part(new THREE.BoxGeometry(0.06,0.3,0.05),0x9a6038,sign,0,0.15,0,0.008);
-  part(new THREE.BoxGeometry(0.62,0.5,0.04),0xb5742f,sign,0,0.52,0,0.01);
-  mesh(new THREE.PlaneGeometry(0.57,0.46),new THREE.MeshBasicMaterial({map:tex}),sign,0,0.52,0.0215);
-  boxSolid(0.3,0.39,-2.15,0.31,0.39,0.03,0);
-}
-
-/* ---------- walking, with a waddle ---------- */
-const SPEED=1.7, BODY_R=0.2, WOBBLES=[['full',1],['light',0.45],['off',0]];
+/* ---------- moving: waddle, gravity, climbing ---------- */
+const SPEED=1.7, BODY_R=0.17, WOBBLES=[['full',1],['light',0.45],['off',0]];
 let wobble=0, phase=0, amp=0, stepN=0, bodyYaw=0, turned=false, clicked=false;
+let feet=0, vy=0, mantle=null, climbHand=null, climbFrom=0;
+const air=V(), climbV=V(), headOff=V(), goal=V();
 const headF=V(), headR=V();
-function bumpWalk(x,z){                    // keeps your body out of solid things
+const topOf=o=>o.kind==='box'?o.y+o.hy:o.top;
+function over(o,x,z,grow){                 // is (x,z) above this shape?
+  const dx=x-o.x, dz=z-o.z;
+  if(o.kind!=='box') return Math.hypot(dx,dz)<o.rad+grow;
+  return Math.abs(o.cos*dx-o.sin*dz)<o.hx+grow && Math.abs(o.sin*dx+o.cos*dz)<o.hz+grow;
+}
+function supportAt(x,z,from){              // the highest thing under you that you could be standing on
+  let s=0; for(const o of solids){ const t=topOf(o); if(!o.off&&o.stand&&t>s&&t<=from+0.12&&over(o,x,z,0.05)) s=t; }
+  return s;
+}
+const roomOut={x:0,z:0};
+function keepInRoom(x,z){ roomOut.x=clamp(x,ROOM.x0+0.15,ROOM.x1-0.15); roomOut.z=clamp(z,ROOM.z0+0.15,ROOM.z1-0.15); return roomOut; }
+function bumpWalk(x,z){                    // keeps your body out of solid things, and in the shed
   const out={x,z};
   for(const o of solids){
+    if(o.off||!o.body||topOf(o)<feet+0.12||(o.kind==='box'&&o.y-o.hy>feet+eye)) continue;
     const dx=out.x-o.x, dz=out.z-o.z, far=o.reach+BODY_R;
     if(dx*dx+dz*dz>far*far) continue;
     if(o.kind==='box'){
-      if(o.y+o.hy<0.08||o.y-o.hy>eye) continue;
       let lx=o.cos*dx-o.sin*dz, lz=o.sin*dx+o.cos*dz;
       let ex=lx-clamp(lx,-o.hx,o.hx), ez=lz-clamp(lz,-o.hz,o.hz); const d=Math.hypot(ex,ez);
       if(d>=BODY_R) continue;
@@ -1450,19 +1854,11 @@ function bumpWalk(x,z){                    // keeps your body out of solid thing
       else{ ez=(Math.sign(lz)||1)*(o.hz-Math.abs(lz)+BODY_R); ex=0; }
       out.x+=o.cos*ex+o.sin*ez; out.z+=-o.sin*ex+o.cos*ez;
     }else{
-      let cx=o.x, cz=o.z, rad=o.rad;
-      if(o.kind==='bar'){
-        const sx=o.b.x-o.a.x, sz=o.b.z-o.a.z, l=sx*sx+sz*sz, t=l?clamp(((out.x-o.a.x)*sx+(out.z-o.a.z)*sz)/l,0,1):0;
-        cx=o.a.x+sx*t; cz=o.a.z+sz*t;
-        const y=o.a.y+(o.b.y-o.a.y)*t, dy=clamp(y,0.1,eye)-y;
-        if(Math.abs(dy)>=rad) continue; rad=Math.sqrt(rad*rad-dy*dy);
-      }
-      const ex=out.x-cx, ez=out.z-cz, d=Math.hypot(ex,ez);
-      if(d<rad+BODY_R && d>1e-6){ out.x=cx+ex/d*(rad+BODY_R); out.z=cz+ez/d*(rad+BODY_R); }
+      const d=Math.hypot(dx,dz);
+      if(d<o.rad+BODY_R && d>1e-6){ out.x=o.x+dx/d*(o.rad+BODY_R); out.z=o.z+dz/d*(o.rad+BODY_R); }
     }
   }
-  const d=Math.hypot(out.x,out.z); if(d>R-0.5){ out.x*=(R-0.5)/d; out.z*=(R-0.5)/d; }
-  return out;
+  return keepInRoom(out.x,out.z);
 }
 function headDirs(){
   pA.set(0,0,-1).applyQuaternion(camera.quaternion); pB.set(0,1,0).applyQuaternion(camera.quaternion);
@@ -1470,6 +1866,64 @@ function headDirs(){
   if(headF.lengthSq()<1e-5) headF.set(0,0,-1);
   headF.normalize(); headR.crossVectors(headF,UP);
 }
+
+/* where a paw really is (from the controller), before walls get in its way */
+const PALM=new THREE.Vector3(0,-0.012,-0.03);
+const palmLocal=(h,out)=>out.copy(PALM).applyQuaternion(arms[h].paw.quaternion).add(arms[h].real||arms[h].paw.position);
+const rawPalm=(h,out)=>toWorld(palmLocal(h,out),out);
+
+/* can a paw hang on here? any wood does, but never the floor */
+const near_=V();
+function woodAt(p){
+  const R=0.07;
+  if(p.y<0.13) return false;
+  if(p.x-ROOM.x0<R||ROOM.x1-p.x<R||p.z-ROOM.z0<R||ROOM.z1-p.z<R||roofY(p.x)-p.y<R) return true;
+  for(const o of solids){
+    if(!o.grip||o.off) continue;
+    const dx=p.x-o.x, dz=p.z-o.z;
+    if(o.kind==='box'){
+      const x=o.cos*dx-o.sin*dz, z=o.sin*dx+o.cos*dz;
+      if(Math.hypot(Math.max(Math.abs(x)-o.hx,0),Math.max(Math.abs(p.y-o.y)-o.hy,0),Math.max(Math.abs(z)-o.hz,0))<R) return true;
+    }else if(Math.hypot(Math.max(Math.hypot(dx,dz)-o.rad,0),Math.max(p.y-o.top,0))<R) return true;
+  }
+  return false;
+}
+function startClimb(h){
+  const G=grab[h];
+  if(!climbHand){ climbFrom=feet; climbV.set(0,0,0); }
+  G.climb={raw:rawPalm(h,V()), vis:G.palm.clone()};
+  climbHand=h; mantle=null; vy=0; air.set(0,0,0);
+  sfx.wood(); buzz(h,0.55,35); puff(G.palm,0xc9a878,3,0.035);
+}
+function endClimb(h){
+  grab[h].climb=null; grab[h].solidAt=null;
+  if(climbHand!==h) return;
+  const o=other(h);
+  if(grab[o].climb){ climbHand=o; rawPalm(o,grab[o].climb.raw); return; }   // the other paw takes the weight
+  climbHand=null;
+  if(tryMantle()) return;
+  vy=clamp(climbV.y,-1.5,2.2);
+  air.set(climbV.x,0,climbV.z).clampLength(0,1.4);
+}
+function tryMantle(){                      // pulled yourself high enough? swing up onto the ledge
+  if(feet<climbFrom+0.06) return false;
+  toWorld(camera.position,pA);
+  let best=null;
+  for(const o of solids){ const t=topOf(o); if(!o.off&&o.stand&&t>feet+0.02&&t<feet+0.5&&over(o,pA.x,pA.z,0.34)&&(!best||t>topOf(best))) best=o; }
+  if(!best) return false;
+  const t=topOf(best); let x=best.x, z=best.z;
+  if(best.kind==='box'){
+    const dx=pA.x-best.x, dz=pA.z-best.z, ix=Math.max(best.hx-0.13,0), iz=Math.max(best.hz-0.13,0);
+    const lx=clamp(best.cos*dx-best.sin*dz,-ix,ix), lz=clamp(best.sin*dx+best.cos*dz,-iz,iz);
+    x+=best.cos*lx+best.sin*lz; z+=-best.sin*lx+best.cos*lz;
+  }
+  const r=keepInRoom(x,z);
+  if(t+eye>roofY(r.x)-0.04) return false;
+  mantle={t:0, from:base.clone(), to:new THREE.Vector3(base.x+r.x-pA.x, t-floorLocal, base.z+r.z-pA.z)};
+  feet=t; vy=0; air.set(0,0,0); sfx.rustle(); buzz('left',0.4,40); buzz('right',0.4,40);
+  return true;
+}
+
 function walk(dt){
   const L=hands.left?.source.gamepad?.axes, Rg=hands.right?.source.gamepad;
   let x=L?.[2]||0, y=L?.[3]||0; const push=Math.hypot(x,y);
@@ -1479,43 +1933,99 @@ function walk(dt){
 
   // right stick: snap turn, height, and click to change the wobble
   const rx=Rg?.axes[2]||0, ry=Rg?.axes[3]||0;
-  if(Math.abs(rx)>0.7&&!turned){
+  if(Math.abs(rx)>0.7&&!turned&&!climbHand){
     turned=true; const a=-Math.sign(rx)*Math.PI/4;
     pA.copy(camera.position).applyQuaternion(rig.quaternion); rig.rotation.y+=a;
     pB.copy(camera.position).applyQuaternion(rig.quaternion); base.add(pA.sub(pB)); vel.applyAxisAngle(UP,a);
+    for(const h in grab) grab[h].solidAt=null;
   }
   if(Math.abs(rx)<0.4) turned=false;
-  if(Math.abs(ry)>0.7&&Math.abs(rx)<0.5){ eye=clamp(eye-Math.sign(ry)*0.3*dt,0.4,1.1); floorLocal=headReal-eye; }
+  if(Math.abs(ry)>0.7&&Math.abs(rx)<0.5){ eye=clamp(eye-Math.sign(ry)*0.3*dt,0.4,1.0); floorLocal=headReal-eye; }
   const press=!!Rg?.buttons[3]?.pressed;
   if(press&&!clicked){ wobble=(wobble+1)%3; sfx.blip(); toWorld(pA.copy(camera.position).addScaledVector(headF,0.5),pB); floatText(pB.setY(pB.y-0.1),'Wobble: '+WOBBLES[wobble][0]); }
   clicked=press;
 
-  base.x+=vel.x*dt; base.z+=vel.z*dt;
-  pA.copy(camera.position).applyQuaternion(rig.quaternion);
-  const hx=base.x+pA.x, hz=base.z+pA.z, fixed=bumpWalk(hx,hz);
-  base.x+=fixed.x-hx; base.z+=fixed.z-hz;
-  base.y=Math.max(-floorLocal, 0.12-camera.position.y);
+  headOff.copy(camera.position).applyQuaternion(rig.quaternion);
+  if(mantle){
+    mantle.t=Math.min(1,mantle.t+dt/0.26); const k=mantle.t, up=Math.sin(k*Math.PI/2), on=k*k*(3-2*k);
+    base.set(lerp(mantle.from.x,mantle.to.x,on), lerp(mantle.from.y,mantle.to.y,up), lerp(mantle.from.z,mantle.to.z,on));
+    vel.set(0,0,0); if(k>=1) mantle=null;
+  }else if(climbHand){
+    // hang on: your body moves so that the paw stays where it took hold
+    palmLocal(climbHand,pB).applyQuaternion(rig.quaternion);
+    goal.copy(grab[climbHand].climb.raw).sub(pB);
+    const hx=goal.x+headOff.x, hz=goal.z+headOff.z, r=keepInRoom(hx,hz); goal.x+=r.x-hx; goal.z+=r.z-hz;
+    goal.y=Math.min(goal.y, roofY(r.x)-0.09-camera.position.y);
+    const sup=supportAt(base.x+headOff.x,base.z+headOff.z,feet);
+    if(feet<=sup+0.02 && goal.y+floorLocal<=sup+0.02) goal.set(base.x, sup-floorLocal, base.z);   // feet on the ground: paws don't drag you along
+    else goal.y=Math.max(goal.y, supportAt(r.x,r.z,feet)-floorLocal);
+    pC.copy(goal).sub(base).divideScalar(dt||1); climbV.lerp(pC,ease(dt,18));
+    base.copy(goal); feet=base.y+floorLocal; vel.set(0,0,0);
+  }else{
+    base.x+=(vel.x+air.x)*dt; base.z+=(vel.z+air.z)*dt;
+    const hx=base.x+headOff.x, hz=base.z+headOff.z, fixed=bumpWalk(hx,hz);
+    base.x+=fixed.x-hx; base.z+=fixed.z-hz;
+    const sup=supportAt(fixed.x,fixed.z,feet);
+    if(feet>sup+0.004||vy>0){                                  // in the air
+      vy-=9.8*dt; feet+=vy*dt;
+      if(vy>0) feet=Math.min(feet, roofY(fixed.x)-0.09-camera.position.y+floorLocal);
+      if(feet<=sup){
+        if(vy<-1.3){ const p=Math.min(1,-vy/3.5); sfx.thud(p); buzz('left',p,60); buzz('right',p,60); pA.set(fixed.x,sup,fixed.z); puff(pA,0xc9a878,9,0.09); }
+        feet=sup; vy=0; air.set(0,0,0);
+      }
+    }else{ feet+=(sup-feet)*ease(dt,18); vy=0; air.multiplyScalar(1-ease(dt,10)); }
+    base.y=Math.max(feet-floorLocal, 0.12-camera.position.y);
+  }
 
   // the waddle
-  const speed=vel.length(), go=Math.min(speed/SPEED,1);
+  const speed=vel.length(), grounded=!climbHand&&!mantle&&vy===0, go=grounded?Math.min(speed/SPEED,1):0;
   amp+=(go*WOBBLES[wobble][1]-amp)*ease(dt,8);
-  if(speed>0.12) phase+=dt*Math.PI*(1.9+1.3*go);
+  if(speed>0.12&&grounded) phase+=dt*Math.PI*(1.9+1.3*go);
   const n=Math.floor(phase/Math.PI);
   if(n!==stepN){
     stepN=n;
-    if(speed>0.3){
-      sfx.step(); buzz('left',0.12*go,18);
-      pB.copy(camera.position).addScaledVector(headR,n%2?0.1:-0.1).addScaledVector(headF,0.12); toWorld(pB,pD); puff(pD.setY(0),0xcfe8a0,4,0.055);
+    if(speed>0.3&&grounded){
+      sfx.step(); if(Math.random()<0.16) sfx.creak(); buzz('left',0.12*go,18);
+      pB.copy(camera.position).addScaledVector(headR,n%2?0.1:-0.1).addScaledVector(headF,0.12); toWorld(pB,pD); puff(pD.setY(feet),0xc9a878,3,0.05);
     }
   }
   const bob=(Math.abs(Math.sin(phase))-0.6)*0.055*amp, sway=Math.sin(phase)*0.028*amp;
   pA.copy(headR).applyQuaternion(rig.quaternion);
   rig.position.copy(base).addScaledVector(pA,sway); rig.position.y+=bob;
 }
+
+/* paws can't pass through wood */
+const PAW_R=0.028, wantP=V(), tipP=V(), tipWas=V(), shift=V();
+function movePawTo(h,world){               // shift the drawn paw so its palm sits at a world point
+  shift.copy(world).sub(toWorld(toPalm(h,tipWas),tipWas)).applyQuaternion(qB.copy(rig.quaternion).invert());
+  arms[h].paw.position.add(shift);
+}
+const toPalm=(h,out)=>out.copy(PALM).applyQuaternion(arms[h].paw.quaternion).add(arms[h].paw.position);
+function solidPaws(dt){
+  for(const h of ['left','right']){
+    const a=arms[h], G=grab[h];
+    if(!a.paw.visible){ G.solidAt=null; continue; }
+    if(G.climb){ movePawTo(h,G.climb.vis); continue; }
+    if(G.lid){ movePawTo(h,handleAt(wantP)); G.solidAt=null; continue; }
+    if(G.box){ stash.updateMatrixWorld(true); movePawTo(h,stash.localToWorld(wantP.copy(G.box.grip))); G.solidAt=null; continue; }
+    if(G.cord){ bulbObj.updateMatrixWorld(true); movePawTo(h,knob.getWorldPosition(wantP)); G.solidAt=null; continue; }
+    toWorld(toPalm(h,wantP),wantP);
+    const speed=G.lastWant?G.lastWant.distanceTo(wantP)/(dt||1):0; (G.lastWant||=V()).copy(wantP);
+    if(!G.solidAt||G.solidAt.distanceTo(wantP)>0.3) G.solidAt=wantP.clone();
+    const p=G.solidAt, n=clamp(Math.ceil(p.distanceTo(wantP)/0.02),1,15);
+    let hit=false;
+    for(let i=0;i<n;i++){ p.lerp(wantP,1/(n-i)); hit=pushOut(p,PAW_R)||hit; }
+    tipP.set(0,0.012,-0.058).applyQuaternion(handQ(h,qA)).add(p); shift.copy(tipP);
+    if(pushOut(tipP,0.012)){ p.add(tipP.sub(shift)); pushOut(p,PAW_R); hit=true; }
+    movePawTo(h,p);
+    if(hit&&!G.touching&&speed>0.7){ const k=Math.min(1,speed/2.5); if(p.y<0.08) sfx.thud(k*0.5); else sfx.knock(k); buzz(h,0.3+k*0.6,30+k*30); puff(p,0xc9a878,4,0.045); }
+    G.touching=hit;
+  }
+}
 function poseBody(dt){
   const yaw=Math.atan2(-headF.x,-headF.z);
   let d=Math.atan2(Math.sin(yaw-bodyYaw),Math.cos(yaw-bodyYaw));
-  const ahead=['left','right'].every(h=>{ pA.copy(arms[h].paw.position).sub(camera.position); return pA.x*headF.x+pA.z*headF.z>0.12; });
+  const ahead=['left','right'].every(h=>{ pA.copy(arms[h].real||arms[h].paw.position).sub(camera.position); return pA.x*headF.x+pA.z*headF.z>0.12; });
   if(ahead) bodyYaw+=d*ease(dt,4);                                   // your whole body turned
   else if(Math.abs(d)>1.9) bodyYaw+=(d-Math.sign(d)*1.9)*ease(dt,8); // just peeking over a shoulder: stay put
   pA.set(0,-0.09,0.08).applyQuaternion(camera.quaternion).add(camera.position);   // your neck
@@ -1523,15 +2033,266 @@ function poseBody(dt){
   torso.rotation.set(0,bodyYaw,Math.sin(phase)*0.05*amp);
 }
 
+/* ---------- the hideout comes alive ---------- */
+/* a green ring on your arm that shows where the PawPad goes back */
+const ring=new THREE.Mesh(new THREE.TorusGeometry(0.043,0.0045,10,40),new THREE.MeshBasicMaterial({color:0x6cff8a,transparent:true,depthWrite:false}));
+ring.visible=false; scene.add(ring);
+/* the stash box: pick it up by any side and put it where you like. Two paws turn it. */
+const stashBox={hands:[], falling:false, vel:V(), time:0, riders:[], yaw0:0, line0:0, mid:V(), ghost:false};
+const boxHull=[]; stash.traverse(o=>{ if(o.material===lineM) boxHull.push(o); });
+const hoverM=new THREE.MeshBasicMaterial({color:0xffe14a,side:THREE.BackSide});
+const BOX_R=0.035, boxPts=[], bp=V(), bq=V(), boxGoal=V();
+for(const x of [-1,-0.5,0,0.5,1]) for(const z of [-1,0,1]) for(const y of [BOX_R,BOX.h-BOX_R]) boxPts.push(new THREE.Vector3(x*(BOX.w/2-BOX_R), y, z*(BOX.d/2-BOX_R)));
+const boxSolids=()=>[...boxParts.map(p=>p.o), lidSolid];
+function placeStash(){                      // move its solid shapes to wherever it is now
+  stash.updateMatrixWorld(true);
+  const c=Math.cos(stash.rotation.y), sn=Math.sin(stash.rotation.y), P=stash.position;
+  for(const p of boxParts){ const o=p.o; o.x=P.x+c*p.x+sn*p.z; o.y=P.y+p.y; o.z=P.z-sn*p.x+c*p.z; o.cos=c; o.sin=sn; }
+  Object.assign(lidSolid,{x:P.x, z:P.z, cos:c, sin:sn, y:lidState.a<0.12?P.y+BOX.h+0.02:-10});
+  let under=0;                              // its shadow sits on whatever is below it
+  for(const p of boxPts){ bp.copy(p).applyAxisAngle(UP,stash.rotation.y).add(P); for(const o of solids){ if(o.off||o.ledge||boxParts.some(q=>q.o===o)||o===lidSolid) continue; const t=topOf(o); if(t>under&&t<=P.y+0.04&&over(o,bp.x,bp.z,0)) under=t; } }
+  boxShade.position.set(P.x,under+0.006,P.z); boxShade.rotation.y=stash.rotation.y;
+}
+function bumpBox(){                         // shove the box out of walls, floor and furniture
+  const own=[...boxSolids(), ...solids.filter(o=>o.ledge)], was=own.map(o=>o.off); own.forEach(o=>o.off=true);   // too narrow to catch a crate
+  let up=0, side=0;
+  for(const p of boxPts){
+    bp.copy(p).applyAxisAngle(UP,stash.rotation.y).add(stash.position); bq.copy(bp);
+    if(pushOut(bq,BOX_R)){ bq.sub(bp); stash.position.add(bq); up=Math.max(up,bq.y); side+=Math.hypot(bq.x,bq.z); }
+  }
+  own.forEach((o,i)=>o.off=was[i]);
+  return {up,side};
+}
+const inBox=w=>{ const l=stash.worldToLocal(w.clone()); return Math.abs(l.x)<BOX.w/2+0.03 && Math.abs(l.z)<BOX.d/2+0.03 && l.y>0 && l.y<BOX.h+0.22; };
+function findRiders(){                      // whatever is in it (or sitting on it) comes along
+  stash.updateMatrixWorld(true);
+  const inv=stash.quaternion.clone().invert(), list=[];
+  const add=(obj,live,wake)=>{ if(inBox(obj.position)) list.push({obj, live, wake, at:stash.worldToLocal(obj.position.clone()), q:inv.clone().multiply(obj.quaternion)}); };
+  if(pad.state==='free') add(pad.obj, ()=>pad.state==='free', hold=>{ pad.asleep=hold; pad.still=0; pad.vel.set(0,0,0); pad.spin.set(0,0,0); });
+  if(bag.state==='free') add(bag.obj, ()=>bag.state==='free', hold=>{ bag.asleep=hold; bag.still=0; bag.vel.set(0,0,0); bag.spin.set(0,0,0); });
+  for(const it of items) if(it.state==='rest'||it.state==='fly') add(it.obj, ()=>it.state!=='held'&&it.state!=='bag', hold=>{ it.state=hold?'rest':'fly'; it.vel.set(0,0,0); });
+  return list;
+}
+function moveRiders(){
+  stash.updateMatrixWorld(true);
+  for(const r of stashBox.riders){ if(!r.live()) continue; r.wake(true); r.obj.position.copy(stash.localToWorld(bp.copy(r.at))); r.obj.quaternion.copy(stash.quaternion).multiply(r.q); }
+}
+function canCarry(h){
+  const G=grab[h];
+  if(stashBox.hands.includes(h)) return false;
+  toWorld(camera.position,bq);
+  if(feet>stash.position.y+0.15 && Math.hypot(bq.x-stash.position.x,bq.z-stash.position.z)<0.4) return false;   // you're standing on it
+  stash.updateMatrixWorld(true);
+  for(const at of [G.palm,G.rawNow]){
+    const l=stash.worldToLocal(bp.copy(at));
+    const out=Math.hypot(Math.max(Math.abs(l.x)-BOX.w/2,0), Math.max(-l.y,l.y-BOX.h-0.05,0), Math.max(Math.abs(l.z)-BOX.d/2,0));
+    const reachingIn=lidState.a>0.3 && Math.abs(l.x)<BOX.w/2-0.06 && Math.abs(l.z)<BOX.d/2-0.06 && l.y>0.07;
+    if(out<0.07&&!reachingIn) return true;
+  }
+  return false;
+}
+function regrip(){                          // remember how each paw is holding it
+  stash.updateMatrixWorld(true);
+  stashBox.yaw0=stash.rotation.y;
+  for(const h of stashBox.hands){ const G=grab[h]; G.box.off.copy(stash.worldToLocal(rawPalm(h,G.rawNow).clone())); handQ(h,G.box.q); }
+  const [a,b]=stashBox.hands;
+  if(b){ const A=grab[a].rawNow, B=grab[b].rawNow; stashBox.line0=Math.atan2(B.x-A.x,B.z-A.z); stashBox.mid.copy(grab[a].box.off).add(grab[b].box.off).multiplyScalar(0.5); }
+}
+function grabBox(h){
+  const G=grab[h];
+  stash.updateMatrixWorld(true);
+  const grip=stash.worldToLocal(G.palm.clone());
+  grip.set(clamp(grip.x,-BOX.w/2,BOX.w/2), clamp(grip.y,0.03,BOX.h), clamp(grip.z,-BOX.d/2,BOX.d/2));
+  G.box={grip, off:V(), q:new THREE.Quaternion()};
+  if(!stashBox.hands.length){
+    stashBox.riders=findRiders();
+    for(const o of boxSolids()) o.off=true;
+    stashBox.falling=false; wakeEverything();
+  }
+  stashBox.hands.push(h); regrip();
+  sfx.wood(); buzz(h,0.7,45);
+}
+function letBoxFall(){
+  stashBox.falling=true; stashBox.ghost=true; stashBox.time=0;
+  for(const o of boxSolids()){ o.off=false; o.body=false; }    // never shoves you: solid to your body once you've stepped clear
+}
+function dropBox(h){
+  grab[h].box=null; grab[h].solidAt=null;
+  const i=stashBox.hands.indexOf(h); if(i<0) return;
+  stashBox.hands.splice(i,1);
+  if(stashBox.hands.length){ regrip(); return; }
+  stashBox.vel.copy(grab[h].vel).clampLength(0,2);
+  letBoxFall();
+}
+function relight(){
+  stash.updateMatrixWorld(true);
+  stash.traverse(m=>{ if(m.material!==woodM) return; const g=m.geometry; paint(g,m.matrixWorld); if(!lampOn){ g.attributes.color.array.set(g.userData.off); g.attributes.color.needsUpdate=true; } });
+}
+function tipOff(){                          // hanging over an edge? which way it should slide
+  const P=stash.position; if(P.y<0.03) return null;
+  const own=boxSolids(), under=solids.filter(o=>!o.off&&!o.ledge&&!own.includes(o)&&Math.abs(topOf(o)-P.y)<0.03);
+  if(under.some(o=>over(o,P.x,P.z,0.02))) return null;
+  let x=0, z=0;
+  for(const p of boxPts){ if(p.y>BOX_R+0.001) continue; bp.copy(p).applyAxisAngle(UP,stash.rotation.y).add(P); if(under.some(o=>over(o,bp.x,bp.z,0.02))){ x+=P.x-bp.x; z+=P.z-bp.z; } }
+  const d=Math.hypot(x,z); return d>0.05?{x:x/d,z:z/d}:null;
+}
+function updateBox(dt){
+  const P=stash.position;
+  if(stashBox.hands.length){
+    const [a,b]=stashBox.hands, A=grab[a];
+    let yaw, hold, off;
+    if(b){
+      const B=grab[b];
+      let d=Math.atan2(B.rawNow.x-A.rawNow.x,B.rawNow.z-A.rawNow.z)-stashBox.line0; yaw=stashBox.yaw0+Math.atan2(Math.sin(d),Math.cos(d));
+      hold=pC.copy(A.rawNow).add(B.rawNow).multiplyScalar(0.5); off=stashBox.mid;
+    }else{                                   // one paw: twisting your wrist turns it
+      handQ(a,qA).multiply(qB.copy(A.box.q).invert());
+      yaw=stashBox.yaw0+2*Math.atan2(qA.y*Math.sign(qA.w||1),Math.abs(qA.w));
+      hold=A.rawNow; off=A.box.off;
+    }
+    const turn=Math.atan2(Math.sin(yaw-stash.rotation.y),Math.cos(yaw-stash.rotation.y));
+    stash.rotation.y+=turn*ease(dt,18);
+    boxGoal.copy(off).applyAxisAngle(UP,stash.rotation.y).negate().add(hold);
+    const n=clamp(Math.ceil(P.distanceTo(boxGoal)/0.025),1,20);
+    for(let i=0;i<n;i++){ P.lerp(boxGoal,1/(n-i)); bumpBox(); }
+    placeStash(); moveRiders();
+    for(const h of [...stashBox.hands]){ stash.updateMatrixWorld(true); if(stash.localToWorld(bp.copy(grab[h].box.grip)).distanceTo(grab[h].rawNow)>0.45){ grab[h].down=true; dropBox(h); } }
+  }else if(stashBox.falling){
+    let landed=false; stashBox.time+=dt;
+    for(let i=0;i<4;i++){
+      const k=dt/4; stashBox.vel.y-=9.8*k; P.addScaledVector(stashBox.vel,k);
+      const hit=bumpBox();
+      if(hit.up>1e-5&&stashBox.vel.y<0){
+        if(stashBox.vel.y<-0.9){ const p=Math.min(1,-stashBox.vel.y/3.5); sfx.thud(p); sfx.wood(); puff(pC.copy(P).setY(P.y+0.03),0xc9a878,12,0.16); }
+        stashBox.vel.y=0; stashBox.vel.x*=0.7; stashBox.vel.z*=0.7; landed=true;
+      }
+      if(hit.side>0.002){ stashBox.vel.x*=0.5; stashBox.vel.z*=0.5; }
+    }
+    placeStash(); moveRiders();
+    const tip=landed&&stashBox.time<2.5?tipOff():null;
+    if(tip){ stashBox.vel.x=tip.x*0.55; stashBox.vel.z=tip.z*0.55; }
+    if(!tip&&(landed&&Math.hypot(stashBox.vel.x,stashBox.vel.z)<0.04||stashBox.time>4)){
+      stashBox.falling=false; stashBox.vel.set(0,0,0); relight(); placeStash(); moveRiders();
+      for(const r of stashBox.riders) if(r.live()) r.wake(false);
+      stashBox.riders=[]; wakeEverything();
+    }
+  }
+  if(stashBox.ghost&&!stashBox.hands.length){
+    toWorld(camera.position,bq); stash.updateMatrixWorld(true);
+    const l=stash.worldToLocal(bq), gap=Math.hypot(Math.max(Math.abs(l.x)-BOX.w/2,0), Math.max(Math.abs(l.z)-BOX.d/2,0));
+    if(gap>BODY_R+0.02){ stashBox.ghost=false; for(const o of boxSolids()) o.body=true; }
+  }
+}
+
+/* the lamp cord: grab the red knob and yank it down */
+const knobOff=V(), knobVel=V(), cordEnd=V();
+function updateCord(dt){
+  const h=['left','right'].find(k=>grab[k].cord);
+  if(h){
+    const G=grab[h], c=G.cord;
+    bulbObj.updateMatrixWorld(true);
+    chain.worldToLocal(cordEnd.copy(G.rawNow)).clampLength(0,CORD+0.12);
+    knobOff.copy(cordEnd); knobOff.y+=CORD; knobVel.set(0,0,0);
+    const pull=c.y-G.rawNow.y;
+    if(!c.done&&pull>0.055){ c.done=true; toggleLamp(); sfx.yank(); buzz(h,1,90); }
+    else if(c.done&&pull<0.015) c.done=false;                 // let it back up and you can yank again
+    bulb.m.x+=(G.rawNow.x-bulb.m.x)*dt*0.5; bulb.m.z+=(G.rawNow.z-bulb.m.z)*dt*0.5;
+    if(chain.localToWorld(bp.copy(cordEnd)).distanceTo(G.rawNow)>0.16){ G.cord=null; G.solidAt=null; sfx.tick(); }
+  }else{                                                       // it springs back and bounces
+    for(let i=0;i<4;i++){ knobVel.addScaledVector(knobOff,-260*dt/4).multiplyScalar(1-6*dt/4); knobOff.addScaledVector(knobVel,dt/4); }
+  }
+  cordEnd.set(0,-CORD,0).add(knobOff);
+  knob.position.copy(cordEnd);
+  beads.forEach((b,i)=>b.position.copy(cordEnd).multiplyScalar((i+0.5)/beads.length));
+}
+
+/* little things going on around you */
+function lightCandle(on){
+  candle.lit=on; flame.visible=candleGlow.visible=on;
+  if(on) sfx.flare(); else { sfx.snuff(); puff(candle.at,0x9a9a9a,7,0.05); }
+}
+let tockN=0, chirpAt=6;
+function updateDetails(dt){
+  const flick=Math.sin(time*13)*0.07+Math.sin(time*29)*0.05;
+  flame.scale.set(1-flick*0.5,1+flick,1-flick*0.5); candleGlow.scale.setScalar(0.2*(1+flick*0.7));
+  if(candle.lit) for(const h of ['left','right']) if(arms[h].paw.visible&&ready>=10&&grab[h].vel.length()>0.25&&grab[h].palm.distanceTo(candle.at)<0.06) lightCandle(false);
+  const M=moteGeo.attributes.position;
+  motes.forEach((m,i)=>M.setXYZ(i, m.home.x+Math.sin(time*0.23+m.ph)*0.05, m.home.y+Math.sin(time*0.17+m.ph*2)*0.045, m.home.z+Math.sin(time*0.19+m.ph*3)*0.05));
+  M.needsUpdate=true;
+  const d=new Date(), mins=d.getMinutes()+d.getSeconds()/60;
+  minHand.rotation.z=-mins/60*Math.PI*2; hourHand.rotation.z=-((d.getHours()%12)+mins/60)/12*Math.PI*2;
+  pendulum.rotation.z=Math.sin(time*Math.PI)*0.28;
+  const n=Math.floor(time+0.5);
+  if(n!==tockN){ tockN=n; toWorld(camera.position,bq); const near=1-bq.distanceTo(clockAt)/1.3; if(near>0) sfx.tock(near); }
+  if(time>chirpAt){ chirpAt=time+7+Math.random()*16; sfx.chirp(); }      // you can't see outside, but you can hear it
+}
+
+const lidVec=V(), knobVec=V();
+function wakeEverything(){ bag.asleep=false; bag.still=0; pad.asleep=false; pad.still=0;
+  for(const it of items) if(it.state==='rest'&&Math.hypot(it.obj.position.x-stash.position.x,it.obj.position.z-stash.position.z)<0.45&&it.obj.position.y>stash.position.y+BOX.h) it.state='fly'; }
+function updateLid(dt){
+  const was=lidState.a;
+  if(lidState.hand){
+    const a=clamp(lidAngle(grab[lidState.hand].rawNow)+lidState.off,0,1.95);
+    lidState.v=(a-lidState.a)/(dt||1); lidState.a=a;
+  }else if(lidState.a>0||lidState.v>0){
+    lidState.v-=Math.cos(lidState.a)*17*dt; lidState.v*=1-dt*1.2; lidState.a+=lidState.v*dt;
+    if(lidState.a>=1.95){ lidState.a=1.95; if(lidState.v>0.6) sfx.wood(); lidState.v=0; }
+    if(lidState.a<=0){
+      lidState.a=0;
+      if(lidState.v<-1.2){ const p=Math.min(1,-lidState.v/6); sfx.slam(p); handleAt(lidVec); puff(lidVec,0xc9a878,8,0.07); lidState.v=-lidState.v*0.18; if(lidState.v<0.7) lidState.v=0; }
+      else lidState.v=0;
+    }
+  }
+  stashLid.rotation.x=-lidState.a;
+  lidSolid.y=lidState.a<0.12?stash.position.y+BOX.h+0.02:-10;
+  if((was<0.12)!==(lidState.a<0.12)) wakeEverything();
+}
+function updateHideout(dt){
+  updateLid(dt); updateBox(dt); updateCord(dt); updateDetails(dt);
+  const paws=['left','right'].filter(h=>arms[h].paw.visible&&ready>=10).map(h=>grab[h]);
+  for(const s of swingers){
+    pA.copy(s.m).sub(s.prev).multiplyScalar(0.995); s.prev.copy(s.m); s.m.add(pA); s.m.y-=9.8*dt*dt;
+    for(const G of paws){
+      pB.copy(s.m).sub(G.palm); const d=pB.length(), min=s.r+0.035;
+      if(d<min&&d>1e-4){
+        s.m.addScaledVector(pB,(min-d)/d); s.m.addScaledVector(G.vel,dt*0.5);
+        if(time>s.hit&&G.vel.length()>0.35){ s.hit=time+0.4; if(s.sound==='bucket') sfx.clang(Math.min(0.7,G.vel.length()/3)); else sfx.tick(); }
+      }
+    }
+    s.m.sub(s.anchor).setLength(s.len).add(s.anchor);
+    s.obj.position.copy(s.m); s.obj.quaternion.setFromUnitVectors(UP,pA.copy(s.anchor).sub(s.m).normalize());
+  }
+  for(const w of webs){
+    if(w.torn>0) w.torn-=dt;
+    for(const G of paws) if(w.torn<=0&&G.vel.length()>0.35&&G.palm.distanceTo(w.m.position)<w.size*0.55){
+      w.torn=14; w.shake=1; sfx.web(); puff(G.palm,0xf2efe6,5,0.05);
+    }
+    w.shake=Math.max(0,w.shake-dt*2);
+    w.m.material.opacity+=((w.torn>0?0.12:0.9)-w.m.material.opacity)*ease(dt,w.torn>0?12:0.7);
+    w.m.scale.setScalar(1+Math.sin(time*38)*0.06*w.shake);
+  }
+  doorShake=Math.max(0,doorShake-dt*3); door.rotation.y=Math.sin(time*55)*0.018*doorShake;
+  // the put-it-back ring
+  const held=pad.state==='held'&&arms.left.paw.visible;
+  ring.visible=held;
+  if(held){
+    armSeg(pA,pB); ring.position.lerpVectors(pA,pB,0.55);
+    ring.quaternion.setFromUnitVectors(pC.set(0,0,1),pD.copy(pB).sub(pA).normalize());
+    const close=pad.near?1:0;
+    ring.material.opacity=close?0.95:0.35+Math.sin(time*5)*0.15; ring.scale.setScalar(1+Math.sin(time*(close?16:5))*(close?0.09:0.04));
+  }
+}
+
 /* ---------- grabbing ---------- */
 const grab={};
-for(const h of ['left','right']) grab[h]={held:null, zip:false, pad:false, down:false, palm:V(), vel:V(), last:V(), offset:V(), q:new THREE.Quaternion(), hover:null, back:false, fresh:true, inBag:false};
+for(const h of ['left','right']) grab[h]={held:null, zip:false, pad:false, down:false, palm:V(), vel:V(), last:V(), offset:V(), q:new THREE.Quaternion(), hover:null, back:false, fresh:true, inBag:false, climb:null, lid:false, box:null, cord:null, solidAt:null, lastWant:null, touching:false, rawNow:V()};
 const other=h=>h==='left'?'right':'left';
 const handQ=(h,out)=>out.copy(rig.quaternion).multiply(arms[h].paw.quaternion);
 const bagLocal=(w,out)=>out.copy(w).sub(bag.obj.position).applyQuaternion(qB.copy(bag.obj.quaternion).invert());
 const boxDist=l=>Math.hypot(Math.max(Math.abs(l.x)-HW,0), Math.max(Math.abs(l.y)-HH,0), Math.max(Math.abs(l.z)-HD,0));
 function behindBack(h){                     // is this paw back where the backpack lives?
-  pA.copy(arms[h].paw.position).sub(camera.position).applyAxisAngle(UP,-bodyYaw);
+  pA.copy(arms[h].real||arms[h].paw.position).sub(camera.position).applyAxisAngle(UP,-bodyYaw);
   return pA.z>-0.02 && Math.abs(pA.x)<0.45 && pA.y<0.2 && pA.y>-0.6;
 }
 function collect(it,h){
@@ -1594,7 +2355,7 @@ function findTarget(h){
       }
     }
   }
-  if((pad.state==='free'||pad.state==='arm'&&h==='right') && pad.obj.visible && G.palm.distanceTo(pad.obj.position)<(pad.state==='free'?0.085:0.068)) return {type:'pad'};
+  if((pad.state==='free'||pad.state==='arm'&&h==='right') && pad.obj.visible && G.palm.distanceTo(pad.obj.position)<(pad.state==='free'?0.12:0.1)) return {type:'pad'};
   let best=null, score=1e9;
   for(const it of items){
     if(it.state==='bag'||grab[other(h)].held===it&&it.kind!=='lid') continue;
@@ -1605,6 +2366,16 @@ function findTarget(h){
     const l=bagLocal(G.palm,pC);
     if(boxDist(l)<0.06 && !G.inBag) return {type:'bag'};
   }
+  if(!lidState.hand){                                          // the front edge of the stash box lid
+    for(const at of [G.palm,G.rawNow]){                      // count the real paw too, if wood is holding the drawn one back
+      const l=stashLid.worldToLocal(lidVec.copy(at));
+      if(Math.hypot(Math.max(Math.abs(l.x)-0.07,0), l.y-0.02, l.z-BOX.d-0.01)<0.085) return {type:'lid'};
+    }
+  }
+  if(!grab[other(h)].cord && G.palm.distanceTo(knob.getWorldPosition(knobVec))<0.085) return {type:'chain'};
+  if(!candle.lit && G.palm.distanceTo(candle.at)<0.085) return {type:'wick'};
+  if(G.palm.distanceTo(doorKnob.getWorldPosition(knobVec))<0.1) return {type:'door'};
+  if(canCarry(h)) return {type:'box'};
   return null;
 }
 function takeInHand(it,h){
@@ -1622,7 +2393,12 @@ function press(h){
     holdBag(h,pA.set(0,HH+0.012,-0.055),'swing'); sfx.strap(); buzz(h,0.9,70); sparkle(G.palm,0x6fb4ff,14,0.5);
     return;
   }
-  if(!t) return;
+  if(!t){ if(woodAt(G.palm)) startClimb(h); return; }
+  if(t.type==='lid'){ G.lid=true; lidState.hand=h; lidState.off=lidState.a-lidAngle(rawPalm(h,G.rawNow)); sfx.wood(); buzz(h,0.6,40); return; }
+  if(t.type==='chain'){ G.cord={y:rawPalm(h,G.rawNow).y, done:false}; sfx.tick(); buzz(h,0.4,25); return; }
+  if(t.type==='wick'){ lightCandle(true); buzz(h,0.5,30); return; }
+  if(t.type==='box'){ grabBox(h); return; }
+  if(t.type==='door'){ doorShake=1; sfx.rattleDoor(); buzz(h,0.9,200); say(G.palm,'STUCK TIGHT','#ffc14d'); return; }
   if(t.type==='zip'){ G.zip=true; bag.zipHand=h; bag.zipOff=clamp(zipX(),-HW+0.022,HW-0.022)-bagLocal(G.palm,pC).x; bag.asleep=false; sfx.tick(); buzz(h,0.35,20); return; }
   if(t.type==='inside'){
     const it=t.it; bag.obj.updateMatrixWorld(true);
@@ -1632,7 +2408,7 @@ function press(h){
   }
   if(t.type==='pad'){
     G.pad=true; pad.holder=h; sfx.grab(); buzz(h,0.6,40);
-    if(pad.state==='arm'){ pad.state='slide'; pA.copy(G.palm); toRig(pA,pB); pad.off=-pB.sub(arm0).dot(armT); pad.s=0; pad.tick=0; }
+    if(pad.state==='arm'){ pad.state='slide'; pA.copy(G.palm); toRig(pA,pB); pad.off=-pB.sub(arm0).dot(armT); pad.s=0; pad.tick=0; pad.blend=0; pad.grabRel.copy(G.palm).sub(pad.obj.position); pad.grabDist=pad.grabRel.length(); }
     else { pad.state='held'; handQ(h,qA).invert(); pad.offset.copy(pad.obj.position).sub(G.palm).applyQuaternion(qA).clampLength(0,0.055); pad.q.copy(qA).multiply(pad.obj.quaternion); pad.away=true; }
     return;
   }
@@ -1652,6 +2428,10 @@ function press(h){
 }
 function release(h){
   const G=grab[h];
+  if(G.climb){ endClimb(h); return; }
+  if(G.box){ dropBox(h); return; }
+  if(G.cord){ G.cord=null; return; }
+  if(G.lid){ G.lid=false; lidState.hand=null; lidState.v=clamp(lidState.v,-5,5); return; }
   if(G.zip){ G.zip=false; bag.zipHand=null; return; }
   if(G.pad){ G.pad=false; releasePad(h); return; }
   if(bag.hands.includes(h)){
@@ -1674,12 +2454,29 @@ function release(h){
   }
   if(it.stash) tryPut(it);
 }
+const segA=V(), segB=V();
+function armSeg(a,b){ toWorld(elbowRig,a); toWorld(wristRig,b); }
+function padToArm(p){                        // how far is this from your left forearm?
+  armSeg(segA,segB); pD.subVectors(segB,segA);
+  const t=clamp(pC.subVectors(p,segA).dot(pD)/(pD.lengthSq()||1),0,1);
+  return pC.copy(segA).addScaledVector(pD,t).distanceTo(p);
+}
+function takeOff(h){
+  const G=grab[h];
+  pad.state='held'; pad.away=false; pad.near=false; handQ(h,qA).invert(); pad.offset.copy(pad.obj.position).sub(G.palm).applyQuaternion(qA).clampLength(0,0.055); pad.q.copy(qA).multiply(pad.obj.quaternion);
+  sfx.strap(); buzz(h,0.7,50);
+}
+function putOn(){                            // hops onto the arm and slides up into place
+  for(const h in grab) grab[h].pad=false;
+  pad.holder=null; pad.state='arm'; pad.near=false; pad.s=armMax; pad.blend=1;
+  pad.from.copy(pad.obj.position); pad.fromQ.copy(pad.obj.quaternion);
+  sfx.strap(); buzz('left',0.6,40); buzz('right',0.3,30);
+}
 function releasePad(h){
   const G=grab[h];
   pad.holder=null;
-  if(pad.state==='slide'){
-    if(pad.s<armMax*0.72){ pad.state='arm'; sfx.click(); buzz('left',0.6,40); return; }
-  }
+  if(pad.state==='slide'){ pad.state='arm'; sfx.click(); buzz('left',0.5,30); return; }   // glides back by itself
+  if(arms.left.paw.visible && pad.away && padToArm(pad.obj.position)<0.14){ putOn(); return; }
   pad.state='free'; pad.asleep=false; pad.still=0; pad.vel.copy(G.vel).clampLength(0,4); pad.spin.set(G.vel.z,0,-G.vel.x).multiplyScalar(3).clampLength(0,8);
 }
 function movePad(h,dt){
@@ -1687,27 +2484,23 @@ function movePad(h,dt){
   if(pad.state==='slide'){
     toRig(G.palm,pB);
     const s=pB.sub(arm0).dot(armT)+pad.off;
-    pA.copy(G.palm).sub(pad.obj.position);
-    if(pA.length()>0.24){ G.pad=false; pad.holder=null; pad.state='arm'; pad.s=0; sfx.click(); return; }
-    if(s<0.004 && pad.s>0.02){ G.pad=false; pad.holder=null; pad.state='arm'; pad.s=0; sfx.click(); buzz('left',0.8,60); buzz(h,0.6,40); sparkle(pad.obj.position,0xffb26b,12,0.35); return; }
-    if(s>armMax+0.01 && h==='right'){                          // off the paw: now it's yours to move
-      pad.state='held'; pad.away=false; handQ(h,qA).invert(); pad.offset.copy(pad.obj.position).sub(G.palm).applyQuaternion(qA).clampLength(0,0.055); pad.q.copy(qA).multiply(pad.obj.quaternion);
-      sfx.strap(); buzz(h,0.7,50); return;
-    }
     pad.s=clamp(s,0,armMax);
-    const tick=Math.floor(pad.s/0.012); if(tick!==pad.tick){ pad.tick=tick; sfx.scrape(); buzz('left',0.25,14); buzz(h,0.2,12); }
+    // a short slide toward the paw, or a little tug any direction, and it's off
+    pA.copy(G.palm).sub(pad.obj.position);
+    if(s>0.035 || Math.abs(pA.length()-pad.grabDist)>0.045 || pA.distanceTo(pad.grabRel)>0.075){ takeOff(h); return; }
+    const tick=Math.floor(pad.s/0.01); if(tick!==pad.tick){ pad.tick=tick; sfx.scrape(); buzz('left',0.25,14); buzz(h,0.2,12); }
     return;
   }
   handQ(h,qA);
   pA.copy(pad.offset).applyQuaternion(qA).add(G.palm);
   pad.obj.position.lerp(pA,ease(dt,30)); pad.obj.quaternion.copy(qA).multiply(pad.q);
-  // bring it back to the left paw to slide it on again
-  if(h==='right' && arms.left.paw.visible){
-    toWorld(wristRig,pB);
-    const d=pad.obj.position.distanceTo(pB);
-    if(d>0.13) pad.away=true;
-    else if(pad.away && d<0.085){ toRig(G.palm,pC); pad.state='slide'; pad.s=armMax-0.004; pad.off=pad.s-pC.sub(arm0).dot(armT); sfx.click(); buzz('left',0.4,30); buzz(h,0.4,30); }
-  }
+  if(!arms.left.paw.visible) return;
+  const d=padToArm(pad.obj.position);
+  if(d>0.17) pad.away=true;
+  const near=pad.away&&d<0.14;
+  if(near&&!pad.near){ sfx.blip(); buzz(h,0.4,30); buzz('left',0.4,30); }
+  pad.near=near;
+  if(pad.away&&d<0.05) putOn();              // touch it to your arm and it grabs on by itself
 }
 function moveZip(h){
   const l=bagLocal(grab[h].palm,pC);
@@ -1727,6 +2520,7 @@ function hands_(dt){
     const G=grab[h], a=arms[h];
     if(!a.paw.visible) continue;
     toWorld(pA.set(0,-0.012,-0.03).applyQuaternion(a.paw.quaternion).add(a.paw.position),G.palm);
+    rawPalm(h,G.rawNow);
     if(G.fresh){ G.last.copy(G.palm); G.fresh=false; }
     pB.copy(G.palm).sub(G.last).divideScalar(dt||1); G.vel.lerp(pB,ease(dt,28)); G.last.copy(G.palm);
     const v=hands[h]?.source.gamepad?.buttons[1]?.value||0;
@@ -1752,9 +2546,9 @@ function hands_(dt){
       it.vel.copy(G.vel);
     }
     // glow on what you're about to grab
-    const busy=G.held||G.zip||G.pad||bag.hands.includes(h);
+    const busy=G.held||G.zip||G.pad||G.climb||G.lid||G.box||G.cord||bag.hands.includes(h);
     const t=busy?null:findTarget(h);
-    const target=!t?null:t.it?t.it:t.type==='pad'?pad:t.type==='zip'?pull:bag;
+    const target=!t?null:t.it?t.it:t.type==='pad'?pad:t.type==='zip'?pull:t.type==='bag'?bag:t.type;
     const back=bag.state==='worn'?!busy&&behindBack(h):bag.hands[0]===h&&behindBack(h);
     if(back&&!G.back){ buzz(h,0.35,30); sfx.blip(); }
     G.back=back;
@@ -1775,6 +2569,8 @@ function hands_(dt){
   const bagLit=lit.has(bag)||((grab.left.back||grab.right.back)&&bag.state==='held');
   bag.glow.forEach(g=>g.visible=bagLit);
   pad.glow.forEach(g=>g.visible=lit.has(pad));
+  for(const m of boxHull) m.material=lit.has('box')?hoverM:lineM;
+  knob.scale.setScalar(lit.has('chain')?1.25:1);
   pullGlow.forEach(g=>g.visible=lit.has(pull));
 }
 function itemPhysics(dt){
@@ -1873,6 +2669,7 @@ function updateBag(dt){
 
 /* ---------- main loop ---------- */
 const clock=new THREE.Clock();
+
 function pawsFromControllers(dt){
   for(const h of ['left','right']){
     const a=arms[h], t=hands[h];
@@ -1881,12 +2678,8 @@ function pawsFromControllers(dt){
     if(!a.real) { a.paw.visible=a.arm.visible=false; continue; }          // keeps the last pose if tracking drops behind your back
     a.paw.visible=a.arm.visible=true;
     a.paw.position.copy(a.real);
-    const swing=phase+(a.side>0?Math.PI:0), w=amp*(h==='left'&&pad.looking?0:1);   // arms swing as you waddle
+    const swing=phase+(a.side>0?Math.PI:0), w=amp*(h==='left'&&(pad.looking||pad.state==='held')?0:1);   // arms swing as you waddle
     a.paw.position.addScaledVector(headF,Math.cos(swing)*0.035*w); a.paw.position.y+=Math.sin(swing)*0.025*w;
-    // paws rest on the ground instead of sinking into it
-    pA.set(0,0,-0.1).applyQuaternion(a.paw.quaternion);
-    const low=rig.position.y+a.paw.position.y+Math.min(-0.035,pA.y-0.012);
-    if(low<0) a.paw.position.y-=low;
     const b=t.source.gamepad?.buttons||[];
     const G=grab[h];
     const pointing=pad.obj.visible && (b[1]?.value||0)<0.35 && !G.held && !G.pad && !G.zip && !bag.hands.includes(h)
@@ -1897,21 +2690,22 @@ function pawsFromControllers(dt){
   }
 }
 function previewPose(dt){                       // what you see on a flat screen
-  base.set(0,0.6-1.5,0); rig.position.copy(base);
+  base.set(0,0.6-1.5,0.55); rig.position.copy(base);
   const L=arms.left.paw, Rp=arms.right.paw;
   L.position.set(0.02,1.27,-0.37); L.quaternion.setFromEuler(new THREE.Euler(0.6,-Math.PI/2,0,'XYZ'));
   Rp.position.set(0.2,1.24,-0.38); Rp.quaternion.setFromEuler(new THREE.Euler(0.35,0.35,-0.2));
   curlPaw(arms.left,0.1,0.1,0.1,dt); curlPaw(arms.right,0,1,1,dt);
 }
 function frame(dt){
-  time+=dt;
+  time+=dt; frameDt=dt;
   const xr=renderer.xr.isPresenting;
   if(xr) renderer.xr.updateCamera(camera);       // newest head pose before posing arms
   headDirs();
   if(xr) pawsFromControllers(dt); else previewPose(dt);
   if(xr && ready<10){
-    if(hands.left||hands.right){ if(++ready===10){ headReal=camera.position.y; floorLocal=headReal-eye; base.set(0,-floorLocal,0); vel.set(0,0,0); rig.position.copy(base); bodyYaw=Math.atan2(-headF.x,-headF.z); grab.left.fresh=grab.right.fresh=true; } }
+    if(hands.left||hands.right){ if(++ready===10){ headReal=camera.position.y; floorLocal=headReal-eye; base.set(0,-floorLocal,0); vel.set(0,0,0); feet=0; vy=0; rig.position.copy(base); bodyYaw=Math.atan2(-headF.x,-headF.z); grab.left.fresh=grab.right.fresh=true; } }
   }else if(xr) walk(dt);
+  if(xr && ready>=10) solidPaws(dt);
   poseBody(dt);
   // shoulders sit on your body, not your head
   fwd.set(-Math.sin(bodyYaw),0,-Math.cos(bodyYaw)); rightV.crossVectors(fwd,UP);
@@ -1923,6 +2717,7 @@ function frame(dt){
   if(arms.right.paw.visible){ solveArm(arms.right); arms.right.arm.visible=true; }
   if(xr && ready>=10){ hands_(dt); itemPhysics(dt); }
   updateBag(dt);
+  updateHideout(dt);
   stats.quiet+=dt;
   if(stats.quiet>2.5&&stats.sus>0){ stats.sus=Math.max(0,stats.sus-dt*5); updateLevel(); }
   updatePad(dt);
@@ -1946,7 +2741,9 @@ else{
     initAudio();
     const s=await navigator.xr.requestSession('immersive-vr',{optionalFeatures:['local-floor']});
     s.addEventListener('end',()=>{
-      ui.hidden=false; vel.set(0,0,0); rig.rotation.set(0,0,0); ready=0;
+      ui.hidden=false; vel.set(0,0,0); rig.rotation.set(0,0,0); ready=0; climbHand=null; mantle=null; air.set(0,0,0); vy=0; feet=0; lidState.hand=null;
+      if(stashBox.hands.length){ stashBox.hands.length=0; letBoxFall(); }
+      for(const h in grab) Object.assign(grab[h],{climb:null,lid:false,box:null,cord:null,down:false,solidAt:null});
       camera.position.set(0,1.5,0); camera.rotation.set(-0.36,0,0);
       renderer.setSize(innerWidth,innerHeight);
     });
