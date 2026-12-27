@@ -935,7 +935,7 @@ function giveBall() {
   h.ball = makeBall(); h.ball.flying = false;
   h.ball.body.type = CANNON.Body.KINEMATIC; h.ball.body.collisionResponse = false;
   h.ball.body.position.copy(h.bones[0].position);
-  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9; h.reaches = []; h.tookBack = -9; h.back_in = null;
+  h.throwing = null; h.cockedAt = -9; h.swing.length = 0; h.back = 0; h.seen = -9; h.upFor = 0; h.glitches = 0; h.found = -9; h.reaches = []; h.tookBack = -9; h.back_in = null; h.pending = null;
 }
 
 // ---------- holding and throwing ----------
@@ -972,6 +972,21 @@ function armReach(h, now, palm) {
 }
 const IN_FRONT = 0.28;                                  // metres in front of your face before the ball can leave
 const OUT = 0.44;                                       // metres from the shoulder that counts as arm extended
+// Cocked by your ear the ball would fill your view, so it fades away there and returns as your arm comes forward.
+const eyeAt = new THREE.Vector3(), fadePalm = new THREE.Vector3(), eyeDir = new THREE.Vector3();
+function fadeHeld() {
+  for (const b of balls) if (b !== hands.right.ball && b.held) { b.held = false; b.mesh.visible = true; b.mesh.material.opacity = 1; }
+  const h = hands.right;
+  if (!h.ball) return;
+  const { mesh } = h.ball; h.ball.held = true;
+  camera.getWorldPosition(eyeAt); camera.getWorldDirection(eyeDir); eyeDir.y = 0; eyeDir.normalize();
+  let show = 0;
+  if (h.group.visible) {
+    const ahead = palmOf(h, fadePalm).sub(eyeAt).dot(eyeDir), far = mesh.position.distanceTo(eyeAt);
+    show = THREE.MathUtils.clamp(Math.max((ahead - 0.22) / 0.14, (far - 0.55) / 0.1), 0, 1);
+  }
+  mesh.material.transparent = true; mesh.material.opacity = show; mesh.visible = show > 0.03;
+}
 function throwControl(now) {
   checkClap(now);
   const h = hands.right;
@@ -1046,83 +1061,77 @@ function windupThrow(h, now, at, ahead, across) {
   let speed = 0;
   if (w.ahead < 0.36) {                                  // picked up early: watch it come through
     if (travel > 0.2 && w.best > 1.6 && (grew < 0.015 || since > 0.2)) speed = clamp(w.best * 1.5, 4, 9);
-  } else if (since >= 0.1 && travel > -0.03 && moved > 0.12 && moved / since > 1.2) {
+  } else if (since >= 0.08 && travel > -0.03 && (w.lost < 0.4 || moved > 0.07)) {   // gone a blink and now way out front
     speed = clamp(moved / since * 1.7, 4.5, 8);        // picked up late, already in the follow-through
   }
   if (!speed) return false;
-  h.back_in = null;
-  const th = newThrow(now); addMoment(th, gaze.clone().multiplyScalar(speed)); launch(h, th, HANDTHROW);
+  throwByHand(h, now, speed);
   return true;
 }
 
 // bare hands: the cameras can't see behind your head, so the whole throw happens where they can
-const HANDTHROW = { easy: 2.2, hardest: 8.5 };          // shorter motion than a full windup, so less hand speed needed
+const HANDTHROW = { easy: 1.8, hardest: 8 };          // shorter motion than a full windup, so less hand speed needed
 function handThrow(h, now) {
   const { body, mesh } = h.ball;
-  let ahead, gap = 0, across = 0, at = null;
-  if (h.group.visible) {
+  if (!h.group.visible) {
+    body.position.copy(seat.copy(headAt).add(offsetFromHead));
+    if (offsetFromHead.dot(headFwd) < 0.32 && offsetFromHead.y > -0.45) h.tookBack = now;   // out of sight, up and back
+    // lost sight of your hand in the middle of a real swing: let the throw finish
+    if (h.pending && now - h.seen > 0.07) return throwByHand(h, now, h.pending);
+  } else {
     palmOf(h, palmNow);
-    at = palmNow.clone().sub(rig.position); const last = h.swing[h.swing.length - 1];
-    gap = now - h.seen;
+    const at = palmNow.clone().sub(rig.position), last = h.swing[h.swing.length - 1], gap = now - h.seen;
     // a single wild jump is a tracking glitch, not your arm
     if (last && gap < 0.05 && at.distanceTo(last.p) / Math.max(now - last.t, 1 / 30) > 16 && ++h.glitches < 3) return;
     h.glitches = 0; h.seen = now;
-    if (gap > 0.08) { h.swing.length = 0; h.found = now; h.throwing = null; }   // don't measure across a blind spot
-    // coming back from behind your head with the ball up: still ready
-    if (gap > 0.25 && palmNow.y - camera.position.y > -0.25 && local.subVectors(palmNow, headAt).dot(headFwd) < 0.3) { h.upFor = 0.2; h.cockedAt = now; h.back = local.dot(headFwd); }
 
     turnQ.copy(h.bones[0].quaternion);
     seat.copy(GRIP.center).applyQuaternion(turnQ).add(h.bones[0].position);
     turnQ.multiply(GRIP.quat);
     body.position.copy(seat); body.quaternion.set(turnQ.x, turnQ.y, turnQ.z, turnQ.w);   // exactly in your grip
     offsetFromHead.subVectors(seat, headAt);
-    h.swing.push({ t: now, p: at });
-    while (now - h.swing[0].t > 0.4) h.swing.shift();
-    ahead = local.subVectors(palmNow, headAt).dot(headFwd);
-    across = acrossBody(palmNow);
-  } else {
-    body.position.copy(seat.copy(headAt).add(offsetFromHead));
-    ahead = offsetFromHead.dot(headFwd);
-    if (ahead < 0.32 && offsetFromHead.y > -0.45) h.tookBack = now;         // out of sight, up and back
-  }
 
-  // ready: ball held up beside your face (or you took it back out of sight from up there)
-  const up = (h.group.visible ? palmNow.y - headAt.y : offsetFromHead.y) > -0.3;
-  if (!h.throwing && up && ahead < 0.32 && (h.group.visible ? gap < 0.08 : now - h.cockedAt < 0.2 || h.upFor > 0.1)) {
-    if (now - h.cockedAt > 0.2) { h.upFor = 0; h.back = ahead; }
-    h.upFor += Math.min(now - h.cockedAt, 0.05);
-    h.back = Math.min(h.back, ahead);
-    h.cockedAt = now;
-  }
-  const ready = h.upFor > 0.1 && now - h.cockedAt < 0.7;
+    const ahead = local.subVectors(palmNow, headAt).dot(headFwd);      // how far in front of your face
+    const across = acrossBody(palmNow), up = palmNow.y - headAt.y;
+    h.swing.push({ t: now, p: at, ahead, across, up });
+    while (now - h.swing[0].t > 0.5) h.swing.shift();
 
-  if (h.group.visible) {
-    // Your hand was back behind you and the cameras have just found it again on your throwing side.
-    if (gap > 0.1 && now - h.tookBack < 0.6 && across > -0.1) h.back_in = { t: now, ahead, from: at.clone(), seen: [] };
-    if (ahead < 0.12 && palmNow.y - headAt.y > -0.45 && across > -0.2) h.tookBack = now;
-    if (h.back_in) windupThrow(h, now, at, ahead, across);   // it judges this moment on its own
+    // taken deep behind your head, out of the cameras' view, and now coming through
+    if (gap > 0.1 && now - h.tookBack < 0.6 && across > -0.2) h.back_in = { t: now, ahead, from: at.clone(), seen: [], lost: gap };
+    if (ahead < 0.12 && up > -0.45 && across > -0.2) h.tookBack = now;
+    if (h.back_in && windupThrow(h, now, at, ahead, across)) return;
 
-    const v = h.ball && !h.back_in && handVelocity(h, now, 0.07);
-    if (v && now - h.found > 0.07) {                  // let tracking settle after it finds your hand again
-      const speed = v.length(), forward = v.dot(headFwd);
-      if (!h.throwing && ready && across > -0.1 && speed > 2 && forward > 0.55 * speed && v.y > -0.75 * speed) { h.throwing = newThrow(now); h.reaches.length = 0; }
-      const th = h.throwing;
-      if (th) {
-        addMoment(th, v);
-        const gained = ahead - h.back;
-        const arm = armReach(h, now, palmNow);           // hold on until your arm is all the way out
-        th.ahead = ahead; th.gained = gained;
-        if ((arm.out && ahead > IN_FRONT) || speed < th.peak * 0.3 || now - th.start > 0.7) {
-          if (gained > 0.3 && ahead > IN_FRONT && across > -0.35 && arm.reach > OUT && th.peak > 2.3) launch(h, th, HANDTHROW);
-          else { h.throwing = null; h.cockedAt = -9; }  // stopped short: a pump fake, you keep it
-        }
+    // The throw itself: the ball was back by your head or shoulder, then drove forward fast.
+    h.pending = null;
+    let rear = -1;                                       // the furthest back it has been in the last half second
+    h.swing.forEach((s, i) => { if (s.ahead <= 0.32 && s.up > -0.55 && s.across > -0.15 && (rear < 0 || s.ahead <= h.swing[rear].ahead)) rear = i; });
+    if (rear >= 0) {
+      const path = h.swing.slice(rear), travel = ahead - path[0].ahead;
+      let peak = 0;                                      // fastest part of the swing, measured over ~1/20 s
+      for (let i = 0, j = 0; i < path.length; i++) {
+        while (j < path.length - 1 && path[j].t - path[i].t < 0.05) j++;
+        const dt = path[j].t - path[i].t;
+        if (dt >= 0.05 && path[j].ahead > path[i].ahead) peak = Math.max(peak, path[j].p.distanceTo(path[i].p) / dt);
+      }
+      // driving forward right now: if the cameras lose your hand here, the ball still goes
+      const recent = path.find(s => now - s.t <= 0.075), took = now - recent.t;
+      if (travel > 0.1 && ahead > 0.14 && across > -0.35 && took > 0.02 && (ahead - recent.ahead) / took > 1.3)
+        h.pending = Math.max(peak, at.distanceTo(recent.p) / took);
+      if (peak > 1.4 && travel > 0.15 && ahead > 0.2 && across > -0.4) {
+        shoulder.set(headAt.x - headFwd.z * 0.17, headAt.y - 0.22, headAt.z + headFwd.x * 0.17);
+        const before = [...path].reverse().find(s => now - s.t >= 0.06);
+        const stopped = before && ahead - before.ahead < 0.025;         // arm has finished reaching
+        // don't wait for the arm to stop: the headset is already a beat behind you
+        const reach = palmNow.distanceTo(shoulder);
+        if ((reach > 0.36 && (ahead > 0.43 || travel > 0.55)) || (stopped && reach > 0.42)) return throwByHand(h, now, peak);
       }
     }
-  } else if (h.throwing && now - h.seen > 0.1) {
-    if (h.throwing.peak > 2.6 && h.throwing.ahead > IN_FRONT && h.throwing.gained > 0.3) return launch(h, h.throwing, HANDTHROW);
-    h.throwing = null;
   }
-  if (h.ball) { body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion); }
+  body.velocity.set(0, 0, 0); body.angularVelocity.set(0, 0, 0); mesh.position.copy(body.position); mesh.quaternion.copy(body.quaternion);
+}
+function throwByHand(h, now, speed) {
+  h.pending = h.back_in = null;
+  const th = newThrow(now); addMoment(th, gaze.clone().multiplyScalar(speed)); launch(h, th, HANDTHROW);
 }
 const LEVEL = 0.17;                                     // head tilt (about 10 degrees) that still counts as level
 function launch(h, th, range = THROW) {
@@ -1278,9 +1287,59 @@ function placePicker() {
   picker.quaternion.copy(wrist.quaternion);
 }
 
+// ---------- throw readout ----------
+// Off unless the link has "debug" in it. After each forward swing the arm pad says what the headset saw.
+const DEBUG = /[?&]debug/.test(location.search);
+let readout, swingLog = null, hadBall = false;
+if (DEBUG) {
+  const c = document.createElement('canvas'); c.width = 496; c.height = 384;
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  const face = new THREE.Mesh(new THREE.PlaneGeometry(0.072, 0.052), new THREE.MeshBasicMaterial({ map: tex }));
+  face.rotation.set(-Math.PI / 2, Math.PI / 2, 0, 'YXZ'); face.position.y = 0.0462; picker.add(face);
+  readout = lines => {
+    const g = c.getContext('2d'); g.fillStyle = '#e4e6e8'; g.fillRect(0, 0, 496, 384);
+    g.fillStyle = '#111'; g.textAlign = 'center';
+    lines.forEach((t, i) => { g.font = i ? '42px sans-serif' : 'bold 60px sans-serif'; g.fillText(t, 248, 68 + i * 58); });
+    tex.needsUpdate = true;
+  };
+  readout(['READY', 'clap, then', 'throw']);
+}
+function coach(now) {
+  if (!DEBUG) return;
+  const h = hands.right, holding = !!h.ball;
+  camera.getWorldPosition(eyeAt); camera.getWorldDirection(eyeDir); eyeDir.y = 0; eyeDir.normalize();
+  if (holding && h.group.visible) {
+    palmOf(h, fadePalm); const at = fadePalm.clone().sub(rig.position), ahead = fadePalm.clone().sub(eyeAt).dot(eyeDir);
+    shoulder.set(eyeAt.x - eyeDir.z * 0.17, eyeAt.y - 0.22, eyeAt.z + eyeDir.x * 0.17);
+    const reach = fadePalm.distanceTo(shoulder), L = coach.last;
+    if (L && now - L.t >= 0.04) {
+      const dt = now - L.t, speed = at.distanceTo(L.at) / dt, going = (ahead - L.ahead) / dt;
+      if (!swingLog && going > 0.8) swingLog = { t: now, back: L.ahead, far: ahead, reach, speed: 0, lost: 0, quiet: now };
+      if (swingLog) {
+        swingLog.far = Math.max(swingLog.far, ahead); swingLog.reach = Math.max(swingLog.reach, reach);
+        swingLog.speed = Math.max(swingLog.speed, speed); swingLog.lost = Math.max(swingLog.lost, dt);
+        if (going > 0.3) swingLog.quiet = now;
+      }
+      coach.last = { t: now, at, ahead };
+    } else if (!L) coach.last = { t: now, at, ahead };
+    coach.back = Math.min(coach.back ?? ahead, ahead) + 0.001;   // drifts forward, so it tracks the latest windup
+  }
+  const thrown = hadBall && !holding; hadBall = holding;
+  const w = swingLog;
+  if (!thrown && !(w && now - w.quiet > 0.25)) return;
+  swingLog = null;
+  const cm = v => Math.round(v * 100) + 'cm';
+  const k = w || { back: 0, far: 0, reach: 0, speed: 0, lost: 0 };
+  const back = Math.min(k.back, coach.back ?? k.back); coach.back = null;
+  if (!thrown && (k.far - back < 0.1 || k.speed < 0.7)) return;       // just moving around
+  const why = thrown ? 'THREW' : k.lost > 0.15 ? 'LOST HAND' : back > 0.32 ? 'NOT BACK' : k.speed < 1.4 ? 'TOO SLOW'
+    : k.far - back < 0.15 ? 'TOO SHORT' : k.reach < 0.38 ? 'ARM BENT' : 'NO THROW';
+  readout([why, 'speed ' + k.speed.toFixed(1), 'back ' + cm(back), 'front ' + cm(k.far), 'reach ' + cm(k.reach), 'lost ' + k.lost.toFixed(2) + 's']);
+}
+
 renderer.setAnimationLoop(time => {
   const dt = Math.min(0.05, Math.max(0.001, (time - lastTime) / 1000)); lastTime = time;
-  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); throwControl(time / 1000); } else updatePreview(time / 1000);
+  if (renderer.xr.isPresenting) { move(dt); updateVRHands(time / 1000, dt); throwControl(time / 1000); fadeHeld(); coach(time / 1000); } else updatePreview(time / 1000);
   stepPhysics(dt);
   for (const name of ['left', 'right']) if (hands[name].group.visible) hands[name].place();
   placePicker();
